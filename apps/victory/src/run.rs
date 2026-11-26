@@ -30,7 +30,7 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
     let quiet = victory_game::watchdog::quiet(&mut prepared.bytes);
-    println!("watchdog       {}", if quiet { "quieted" } else { "not found" });
+    println!("watchdog       {} of 3 checks quieted: {}", quiet.len(), quiet.join(", "));
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
