@@ -1390,6 +1390,8 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         }
     }
     #[cfg(windows)]
+    log_planes(planes, plane_parameters);
+    #[cfg(windows)]
     if !sent_behind
         && planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
@@ -1415,6 +1417,75 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     let _ = (planes, plane_parameters);
     S_OK
 }
+/// What a present names, logged whenever it differs from the last present
+/// (40 lines at most a run): the planes as the console lays out its plane
+/// parameters (48 bytes each: token, resource count, resources, source
+/// rectangles, placements, color space and flags), each resource with its
+/// host copy's size and format, and the raw words, by which that layout is
+/// checked. Only the first plane's first resource is shown in the window;
+/// a Series S run presented black with every draw running (2026-11-26).
+#[cfg(windows)]
+fn log_planes(planes: u32, parameters: *const Plane) {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if parameters.is_null() || planes == 0 || LINES.load(Ordering::Relaxed) >= 40 {
+        return;
+    }
+    // Everything past the first plane's first resource is read by the
+    // guessed layout, so through the kernel, which fails where nothing is.
+    let read = |at: u64, words: usize| -> Option<Vec<u64>> {
+        let mut out = vec![0u64; words];
+        // SAFETY: a plain buffer of `words` words.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), words * 8) };
+        (at != 0 && crate::host::read_into(at as *const u8, bytes)).then_some(out)
+    };
+    let Some(words) = read(parameters as u64, planes.min(4) as usize * 6) else {
+        return;
+    };
+    // A resource of ours has the first plane's resource's vtable.
+    let first = read(parameters as u64 + 16, 1).and_then(|p| read(p[0], 1)).map(|r| r[0]);
+    let vtable = first.and_then(|r| read(r, 1)).map(|v| v[0]);
+    let mut shape = Vec::new();
+    for (i, plane) in words.chunks_exact(6).enumerate() {
+        let count = (plane[1] as u32).min(4) as usize;
+        let resources = read(plane[2], count).unwrap_or_default();
+        let rects = read(plane[3], count * 2);
+        let mut parts = Vec::new();
+        for (r, &resource) in resources.iter().enumerate() {
+            let ours = vtable.is_some() && read(resource, 1).map(|v| v[0]) == vtable;
+            let desc = ours.then(|| crate::resource::texture_memory(resource as This)).flatten();
+            let rect = rects.as_ref().map(|w| {
+                let (a, b) = (w[2 * r], w[2 * r + 1]);
+                [a as i32, (a >> 32) as i32, b as i32, (b >> 32) as i32]
+            });
+            parts.push(format!(
+                "resource {r}: {}, src {rect:?}",
+                desc.map_or_else(|| "not a texture of ours".to_owned(), |(_, d)| format!("{d:?}"))
+            ));
+        }
+        shape.push(format!(
+            "plane {i}: {} resources [{}], placements {}, color space and flags {:#x}",
+            plane[1] as u32,
+            parts.join("; "),
+            if plane[4] == 0 { "none" } else { "given" },
+            plane[5]
+        ));
+    }
+    let shape = shape.join(" | ");
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == shape {
+        return;
+    }
+    LINES.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(
+        frame = FRAMES.load(Ordering::Relaxed),
+        planes,
+        words = ?words.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>(),
+        "present: {shape}"
+    );
+    *last = shape;
+}
+
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
 #[cfg(all(windows, feature = "diagnostics"))]
