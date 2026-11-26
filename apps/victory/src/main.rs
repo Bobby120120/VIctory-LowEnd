@@ -14,6 +14,17 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+// D3D12 Agility SDK: Windows 10's in-box runtime refuses the heap-indexed root
+// signatures the shaders need (SM 6.6). With these exported (see build.rs),
+// d3d12.dll loads `D3D12\D3D12Core.dll` beside the exe instead; without that
+// file it falls back to the in-box runtime. The version must match that DLL.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKVersion: u32 = 620;
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static D3D12SDKPath: &u8 = &b".\\D3D12\\\0"[0];
+
 #[derive(Parser)]
 #[command(
     name = "victory",
