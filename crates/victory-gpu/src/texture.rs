@@ -793,6 +793,9 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         once!("a texture's staging buffer could not be made again; its upload waits");
         return;
     };
+    // The copies below name the buffer without holding it, and it may be
+    // let go before this list runs (`Staging::let_buffer_go`).
+    list.keep(&buffer);
     const COPY_DEST: u32 = 0x400;
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging buffer lives as long as `staging`, which the deferred
@@ -1069,19 +1072,24 @@ impl Staging {
         Some(resource)
     }
 
-    /// Lets the staging buffer go if its upload has run, no list holds it
-    /// and no held level waits for the card's room; returns its bytes.
-    fn let_buffer_go(self: &Arc<Self>) -> u64 {
+    /// Lets the staging buffer go if its upload has run and no held level
+    /// waits for the card's room; returns its bytes. Lists still naming the
+    /// texture need not have been reset: one that recorded a copy from the
+    /// buffer keeps the buffer itself ([`upload`]), and nothing writes it
+    /// again. (Waiting for no list to name it let one buffer go a second:
+    /// the lists of the frames before keep the textures they drew.)
+    fn let_buffer_go(&self) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
-        let done = Arc::strong_count(self) == 1
-            && self.uploaded.load(Relaxed)
-            && !self.dirty.load(Relaxed)
-            && self.waiting.load(Relaxed) == 0;
+        let done = self.uploaded.load(Relaxed) && !self.dirty.load(Relaxed) && self.waiting.load(Relaxed) == 0;
         if !done {
             return 0;
         }
         let gone = self.buffer.lock().unwrap_or_else(|e| e.into_inner()).take();
-        gone.map_or(0, |b| b.bytes)
+        gone.map_or(0, |mut b| {
+            // Not back to the spare ones: a list kept may still copy from it.
+            b.pooled = 0;
+            b.bytes
+        })
     }
 
     /// Forgets what the staging buffer was last filled from: the next
