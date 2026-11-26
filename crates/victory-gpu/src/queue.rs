@@ -146,7 +146,7 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
         return false;
     }
     // SAFETY: the title passes `planes` plane descriptions.
-    let Some(plane) = (unsafe { plane_parameters.as_ref() }) else {
+    let Some(plane) = (unsafe { shown_plane(planes, plane_parameters).as_ref() }) else {
         return false;
     };
     if plane.count == 0 || plane.resources.is_null() {
@@ -1281,7 +1281,19 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the first plane's first resource in our window.
+/// The plane shown in the window: the first, or the one
+/// `VICTORY_PRESENT_PLANE` names (from 0) where the present has that many.
+/// The title's plane parameters lie 72 bytes apart ([`log_planes`]).
+fn shown_plane(planes: u32, parameters: *const Plane) -> *const Plane {
+    static WANTED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let wanted = *WANTED.get_or_init(|| {
+        std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    let index = wanted.min(planes.saturating_sub(1)) as usize;
+    parameters.cast::<u8>().wrapping_add(72 * index).cast()
+}
+
+/// Shows one plane's first resource in our window ([`shown_plane`]).
 ///
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
@@ -1395,7 +1407,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     if !sent_behind
         && planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+        && let Some(plane) = unsafe { shown_plane(planes, plane_parameters).as_ref() }
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
@@ -1419,11 +1431,13 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
 }
 /// What a present names, logged whenever it differs from the last present
 /// (40 lines at most a run): the planes as the console lays out its plane
-/// parameters (48 bytes each: token, resource count, resources, source
-/// rectangles, placements, color space and flags), each resource with its
-/// host copy's size and format, and the raw words, by which that layout is
-/// checked. Only the first plane's first resource is shown in the window;
-/// a Series S run presented black with every draw running (2026-11-26).
+/// parameters (72 bytes each: token, resource count, resources, source
+/// rectangles, placements, color space and flags, three more words; the
+/// stride read from a Series S present, whose second plane's resources
+/// lie 24 bytes past the first's), each resource with the title's
+/// description, and the raw words. Only the first plane's first resource
+/// is shown in the window; a Series S run presented black with every draw
+/// running, and presents two planes (2026-11-26).
 #[cfg(windows)]
 fn log_planes(planes: u32, parameters: *const Plane) {
     static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -1439,17 +1453,24 @@ fn log_planes(planes: u32, parameters: *const Plane) {
         let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), words * 8) };
         (at != 0 && crate::host::read_into(at as *const u8, bytes)).then_some(out)
     };
-    let Some(words) = read(parameters as u64, planes.min(4) as usize * 6) else {
+    const WORDS: usize = 9;
+    let Some(words) = read(parameters as u64, planes.min(4) as usize * WORDS) else {
         return;
     };
     // A resource of ours has the first plane's resource's vtable.
     let first = read(parameters as u64 + 16, 1).and_then(|p| read(p[0], 1)).map(|r| r[0]);
     let vtable = first.and_then(|r| read(r, 1)).map(|v| v[0]);
     let mut shape = Vec::new();
-    for (i, plane) in words.chunks_exact(6).enumerate() {
+    for (i, plane) in words.chunks_exact(WORDS).enumerate() {
         let count = (plane[1] as u32).min(4) as usize;
         let resources = read(plane[2], count).unwrap_or_default();
         let rects = read(plane[3], count * 2);
+        // The placement, as four floats and as four integers: which it is
+        // is read off the values.
+        let place = read(plane[4], 2).map(|w| {
+            let parts = [w[0] as u32, (w[0] >> 32) as u32, w[1] as u32, (w[1] >> 32) as u32];
+            (parts.map(f32::from_bits), parts.map(|p| p as i32))
+        });
         let mut parts = Vec::new();
         for (r, &resource) in resources.iter().enumerate() {
             let ours = vtable.is_some() && read(resource, 1).map(|v| v[0]) == vtable;
@@ -1464,11 +1485,13 @@ fn log_planes(planes: u32, parameters: *const Plane) {
             ));
         }
         shape.push(format!(
-            "plane {i}: {} resources [{}], placements {}, color space and flags {:#x}",
+            "plane {i}: {} resources [{}], placement {place:?}, color space and flags {:#x}, then {:#x} {:#x} {:#x}",
             plane[1] as u32,
             parts.join("; "),
-            if plane[4] == 0 { "none" } else { "given" },
-            plane[5]
+            plane[5],
+            plane[6],
+            plane[7],
+            plane[8]
         ));
     }
     let shape = shape.join(" | ");
