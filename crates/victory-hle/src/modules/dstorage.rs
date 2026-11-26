@@ -358,6 +358,39 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// Where the last read started from a file ends (file object, offset),
+    /// for [`pick`]; how many starts in a row passed the oldest read over;
+    /// reads started out of order since the start, and in all.
+    head: (usize, u64),
+    passed_over: u32,
+    swept: (u64, u64),
+}
+
+/// The reads of a queue looked at for the one nearest the disk's head.
+const SWEEP_WINDOW: usize = 32;
+/// Starts in a row that may pass the oldest read over before it goes.
+const SWEEP_PATIENCE: u32 = 16;
+
+/// Which of a queue's waiting reads to start: the nearest one at or after
+/// `head` in the same file among the first [`SWEEP_WINDOW`], else the
+/// oldest (`VICTORY_DISK_ORDER=fifo`: always the oldest). On the hard drive
+/// this PC streams from, reads taken in the title's order sent the head
+/// across the archives for every one: 2-8 MB/s with the drive 98-100 % busy
+/// and some 44 ms a read with 8 in flight (2026-11-26). Status entries still
+/// come in order: they wait for every earlier read whatever order the reads
+/// run in ([`Lane::flush`]).
+fn pick(reads: &VecDeque<(u64, Request)>, head: (usize, u64), passed_over: u32) -> usize {
+    static FIFO: OnceLock<bool> = OnceLock::new();
+    if *FIFO.get_or_init(|| std::env::var("VICTORY_DISK_ORDER").is_ok_and(|v| v == "fifo")) || passed_over >= SWEEP_PATIENCE {
+        return 0;
+    }
+    reads
+        .iter()
+        .take(SWEEP_WINDOW)
+        .enumerate()
+        .filter(|(_, (_, r))| r.options & MEMORY_SOURCE == 0 && r.source as usize == head.0 && r.offset >= head.1)
+        .min_by_key(|(_, (_, r))| r.offset - head.1)
+        .map_or(0, |(i, _)| i)
 }
 
 /// A queue's requests in the scheduler.
@@ -418,6 +451,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    head: (0, 0),
+                    passed_over: 0,
+                    swept: (0, 0),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -575,14 +611,28 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, request) = lane.reads.front()?;
+        let at = pick(&lane.reads, self.head, self.passed_over);
+        let &(seq, request) = lane.reads.get(at)?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        lane.reads.remove(at);
+        self.passed_over = if at == 0 { 0 } else { self.passed_over + 1 };
+        self.swept.0 += u64::from(at != 0);
+        self.swept.1 += 1;
+        if self.swept.1.is_power_of_two() || self.swept.1.is_multiple_of(100_000) {
+            tracing::info!(
+                reads = self.swept.1,
+                out_of_order = self.swept.0,
+                "dstorage: reads started, of them the nearest to the disk's head out of order (VICTORY_DISK_ORDER=fifo: none)"
+            );
+        }
+        if request.options & MEMORY_SOURCE == 0 {
+            self.head = (request.source as usize, request.offset + u64::from(request.source_size));
+        }
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -942,16 +992,21 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
         let bounce = options & (PAGE_DESTINATION | MEMORY_SOURCE) == 0;
-        return into_destination(request, size, |out| {
-            if !bounce {
-                return read_into(request, out).map(|()| size);
-            }
+        if bounce {
+            // Read before the destination is told of (`into_destination`):
+            // a texture pass between telling and the bytes took what was
+            // there before, and kept it with `VICTORY_HEAP_RECHECK=0`; the
+            // disk read is the long part (44 ms a read on the hard drive).
             let mut data = vec![0; size];
-            read_into(request, &mut data)?;
-            out.copy_from_slice(&data);
-            Ok(size)
-        })
-        .map_err(|hr| fail(hr, "copying"));
+            read_into(request, &mut data).map_err(|hr| fail(hr, "copying"))?;
+            return into_destination(request, size, |out| {
+                out.copy_from_slice(&data);
+                Ok(size)
+            })
+            .map_err(|hr| fail(hr, "copying"));
+        }
+        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+            .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
@@ -1518,7 +1573,51 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            head: (0, 0),
+            passed_over: 0,
+            swept: (0, 0),
         }
+    }
+
+    /// Reads of one file waiting at offsets 500, 100 and 300 (and one of
+    /// another file): from the head at 0 the nearest after it goes first,
+    /// then the next, as the head moves on.
+    #[test]
+    fn reads_go_nearest_after_the_head_first() {
+        let file = 0x1000 as *const c_void;
+        let other = 0x2000 as *const c_void;
+        let mut reads: VecDeque<(u64, Request)> = [(0, 500), (1, 100), (2, 300)]
+            .into_iter()
+            .map(|(seq, offset)| (seq, request(0, std::ptr::null_mut(), 64, file, offset, 64)))
+            .collect();
+        reads.push_back((3, request(0, std::ptr::null_mut(), 64, other, 0, 64)));
+        assert_eq!(pick(&reads, (file as usize, 0), 0), 1, "offset 100 first");
+        reads.remove(1);
+        assert_eq!(pick(&reads, (file as usize, 164), 1), 1, "then 300");
+        // Another file's head: nothing of this file after it, the oldest.
+        assert_eq!(pick(&reads, (other as usize, 64), 0), 0);
+        // Passed over long enough: the oldest, whatever is nearer.
+        assert_eq!(pick(&reads, (file as usize, 0), SWEEP_PATIENCE), 0);
+    }
+
+    /// A status entry behind reads started out of order is written only
+    /// when every read before it has finished.
+    #[test]
+    fn statuses_wait_for_reads_started_out_of_order() {
+        let mut lanes = lanes(STAGING);
+        let id = 7;
+        lanes.lanes.insert(id, Lane::new(0, 16));
+        let file = 0x1000 as *const c_void;
+        for offset in [500u64, 100] {
+            let r = request(0, std::ptr::null_mut(), 64, file, offset, 64);
+            lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(r));
+        }
+        lanes.submit(id);
+        lanes.head = (file as usize, 0);
+        let near = lanes.start().unwrap();
+        assert_eq!(near.request.offset, 100, "the nearer read starts first");
+        let lane = lanes.lanes.get(&id).unwrap();
+        assert_eq!(lane.reads.front().map(|r| r.1.offset), Some(500), "the older read still waits, first in line");
     }
 
     fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {

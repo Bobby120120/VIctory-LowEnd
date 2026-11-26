@@ -540,8 +540,12 @@ pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Of [`HEAP_BUFFER_MICROS`], the microseconds of the pass over textures
 /// picked by index that runs inside it (`heap_textures`), and the buffer
-/// slots the pass over buffer views looked at; since the last frame line.
-pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// slots the pass over buffer views looked at; then the microseconds of its
+/// look at those slots and of its refreshes of their host copies, and the
+/// bytes of copies with no write watch it refreshed whole; then, of the
+/// look, the nanoseconds in making host slots (`mirror`) and in finding
+/// the host copies they show (`buffer_copy`); since the last frame line.
+pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -1579,10 +1583,13 @@ impl State {
         // Per host heap: the host copy and range each slot's buffer view
         // reads, kept from pass to pass. Only the slots written since the
         // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s
-        // at best); all of them every 16 passes, because a view of a
-        // released resource goes stale without a write, and a slot written
-        // before its memory had a host copy is only made then.
-        type Ranges = std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>;
+        // at best), and a sixteenth of all of them by index, so each slot
+        // again every 16 passes: a view of a released resource goes stale
+        // without a write, and a slot written before its memory had a host
+        // copy is only made then. (All of them every sixteenth pass was one
+        // pass of 49,543 slots, 122 ms, every sixteenth frame in test10.)
+        // (Also what the host slot was made from, `HostHeap::made_key`.)
+        type Ranges = std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64, u64)>;
         static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ranges)>>> =
             std::sync::Mutex::new(None);
         let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1590,13 +1597,15 @@ impl State {
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_insert_with(|| (0, Ranges::new()));
-        let changed = host.buffer_changes();
-        let slots = if *passes % 16 == 0 {
-            ranges.clear();
-            host.buffer_slots()
-        } else {
-            changed
-        };
+        let part = (*passes % 16) as u32;
+        let mut swept: Vec<u32> = host.buffer_slots().into_iter().filter(|&index| index % 16 == part).collect();
+        swept.sort_unstable();
+        // This sixteenth's slots that hold no buffer view any more.
+        ranges.retain(|&index, _| index % 16 != part || swept.binary_search(&index).is_ok());
+        let mut slots = host.buffer_changes();
+        slots.extend(swept);
+        slots.sort_unstable();
+        slots.dedup();
         *passes += 1;
         // Whether the device was there before the pass: a view that removes
         // it is named below.
@@ -1604,11 +1613,14 @@ impl State {
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
         for (n, &index) in slots.iter().enumerate() {
-            ranges.remove(&index);
+            let before = ranges.remove(&index);
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
-            let Some(view) = host.mirror(index, handle, true) else {
+            let mirror_began = std::time::Instant::now();
+            let mirrored = host.mirror(index, handle, true);
+            HEAP_PASS_PARTS[5].fetch_add(mirror_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let Some(view) = mirrored else {
                 continue;
             };
             // Every 64 views while the device lives (a cheap query).
@@ -1626,22 +1638,42 @@ impl State {
                 tracing::error!(why, slot = index, "the host device went while buffer views of the heap were made; one of: {last:#?}");
                 crate::host::log_removal_context();
             }
+            // A slot made from the same view as at its last look shows the
+            // same copy: the one found then. (Making a slot notes it as
+            // changed, so every slot the title wrote was looked at twice,
+            // and the sweep's sixteenth is mostly such slots: test11 found
+            // copies for 15,000-41,000 slots a frame, 12-42 ms.) A slot
+            // whose view went has no view here; one that had no copy at its
+            // last look has nothing kept and is looked up again.
+            let key = host.made_key(index);
+            if let Some(before) = before
+                && key != 0
+                && before.3 == key
+            {
+                ranges.insert(index, before);
+                continue;
+            }
             // The copy the slot shows (`buffer_copy`), not the one the
             // view's range alone would find.
-            let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
+            let copy_began = std::time::Instant::now();
+            let found = crate::descriptor::host::buffer_copy(&view);
+            HEAP_PASS_PARTS[6].fetch_add(copy_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let Some((shadow, address, len)) = found else {
                 continue;
             };
             #[cfg(feature = "diagnostics")]
             if host.shows(index, &shadow.buffer) == Some(false) {
                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
-            ranges.insert(index, (shadow, address, address + len));
+            ranges.insert(index, (shadow, address, address + len, key));
         }
         let views = ranges.len() as u32;
+        HEAP_PASS_PARTS[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let refresh_began = std::time::Instant::now();
         // Per host copy, the span its picked views cover.
         let mut spans: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
             std::collections::HashMap::new();
-        for (shadow, from, to) in ranges.values() {
+        for (shadow, from, to, _) in ranges.values() {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
             span.1 = span.1.min(*from);
@@ -1678,9 +1710,11 @@ impl State {
                         whole.insert(key, frame);
                     }
                 }
+                HEAP_PASS_PARTS[4].fetch_add(to - from, Ordering::Relaxed);
             }
             shadow.refresh(list, *from, to - from);
         }
+        HEAP_PASS_PARTS[3].fetch_add(refresh_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         let textures_began = std::time::Instant::now();
         self.heap_textures(list, heap, host);
         HEAP_PASS_PARTS[0].fetch_add(textures_began.elapsed().as_micros() as u64, Ordering::Relaxed);

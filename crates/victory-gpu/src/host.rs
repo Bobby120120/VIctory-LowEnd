@@ -187,6 +187,7 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    mapped_census();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -213,7 +214,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        reap(vec![Retired(Box::new(object))]);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -236,7 +237,40 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop(done);
+    reap(done.into_iter().map(|(_, r)| r).collect());
+}
+
+/// Drops `objects` on a thread of their own (`victory-reaper`). A host
+/// texture's last release is the driver giving its memory back, a kernel
+/// call of a millisecond or more: test12p had 7 ms a frame of those on the
+/// submitting thread, which the frame waits for. Dropped where they are if
+/// the thread cannot be had.
+fn reap(objects: Vec<Retired>) {
+    use std::sync::mpsc::{Sender, channel};
+    static REAPER: OnceLock<Option<Mutex<Sender<Vec<Retired>>>>> = OnceLock::new();
+    if objects.is_empty() {
+        return;
+    }
+    let reaper = REAPER.get_or_init(|| {
+        let (send, receive) = channel::<Vec<Retired>>();
+        std::thread::Builder::new()
+            .name("victory-reaper".into())
+            .spawn(move || {
+                for objects in receive {
+                    drop(objects);
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match reaper {
+        Some(send) => {
+            if let Err(back) = send.lock().unwrap_or_else(|e| e.into_inner()).send(objects) {
+                drop(back.0);
+            }
+        }
+        None => drop(objects),
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1005,7 +1039,10 @@ mod tests {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Swapped for a new one now and then ([`fresh_allocator_every`]).
+    allocator: Mutex<ID3D12CommandAllocator>,
+    /// Resets since the list was made.
+    resets: std::sync::atomic::AtomicU32,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1105,6 +1142,20 @@ fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
 }
+
+/// `VICTORY_FRESH_ALLOCATOR=N`: every Nth reset of a host list gives it a
+/// new command allocator and lets the old one go (unset or 0: never). An
+/// allocator keeps the command memory its biggest recording needed until
+/// it is released, and the title keeps some 950 lists alive: test6 to
+/// test9 had about 4.4 GB of write-combined memory at addresses none of
+/// our buffers are at, on a PC with 16 GB and the game paging.
+fn fresh_allocator_every() -> u32 {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("VICTORY_FRESH_ALLOCATOR").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Allocators made new by [`fresh_allocator_every`] since the start.
+static FRESH_ALLOCATORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -2318,7 +2369,11 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
-    /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+    /// Pieces of upload memory of ours the list's copies read (texture
+    /// staging, `crate::texture`), given back once the list is reset.
+    pieces: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// The bytes of `uploads` and `pieces` (counted in [`ALIVE`] while
+    /// they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -2365,7 +2420,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((self.uploads.len() + self.pieces.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -2989,7 +3044,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         // buffer of its own, four a frame, 43 to 60 ms a
                         // frame) and neither side had other bytes after
                         // one. A copy INTO such a range still waits.
-                        if !touches(written, dst, dst + len) && fill_ahead::on() {
+                        if !touches(written, dst, dst + len) && fill_ahead::may_read(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -3007,7 +3062,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, src, src + len) {
                         // Not waited for, and checked when the flights land
                         // (`fill_ahead`).
-                        if fill_ahead::on() {
+                        if fill_ahead::may_read(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -3041,8 +3096,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// Fills of upload memory (a constant buffer a table names, copied into
 /// the list's own memory when the list is submitted) that read title memory
 /// flights "may write" are no longer waited for; what the flights then
-/// write is checked against them, and the first fill that read bytes a
-/// flight changed afterwards turns the waiting back on for good.
+/// write is checked against them, and a fill that read bytes a flight
+/// changed afterwards turns the waiting back on for the bytes it read.
 ///
 /// Why: a flight declares every range its shaders can store to, and the
 /// title has an unordered view over the whole of its 174 MB buffer, whose
@@ -3059,7 +3114,13 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// that one submission draw with them. `wrote` sees it when the flight
 /// lands (the bytes going into title memory are compared with the ones
 /// there, over every fill that read ahead of them) and from then on fills
-/// wait as before. `VICTORY_FILL_WAIT=1`: they wait from the start.
+/// and copies reading those bytes wait as before. Until test9 one such
+/// fill made every fill and copy wait: each Series S run (test6 to test9)
+/// missed once, the same 2 KiB at 0x98cf7e1f0 in its first frame in the
+/// world, and from then on two buffer copies a frame that read elsewhere
+/// waited 165 to 227 ms a frame. Past [`fill_ahead::MISSED_MOST`] missed
+/// ranges all of them wait again. `VICTORY_FILL_WAIT=1`: they wait from
+/// the start.
 mod fill_ahead {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -3072,8 +3133,12 @@ mod fill_ahead {
     /// every present that waits).
     const KEEP: u64 = 16;
 
-    /// A flight changed bytes a fill had read ahead of it: fills wait.
+    /// More missed ranges than [`MISSED_MOST`]: every fill waits.
     static WAIT: AtomicBool = AtomicBool::new(false);
+    /// Title memory that fills read ahead of a flight that then changed it
+    /// (in order, joined): fills and copies reading there wait for flights.
+    static MISSED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    pub(super) const MISSED_MOST: usize = 4096;
     /// Since the last frame line: fills that read ahead; landings' writes
     /// that touched one's piece. Since the start: fills that read bytes a
     /// flight then changed.
@@ -3105,6 +3170,25 @@ mod fill_ahead {
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_WAIT").is_none_or(|v| v != "1")) && !WAIT.load(Relaxed)
+    }
+
+    /// Whether `[src, src + len)` may be read ahead of flights: no fill
+    /// there has missed a flight's write before.
+    pub(super) fn may_read(src: usize, len: usize) -> bool {
+        on() && !super::touches(&MISSED.lock().unwrap_or_else(|e| e.into_inner()), src, src + len)
+    }
+
+    /// Fills that read `missed` (from, to) took bytes from before: those
+    /// ranges wait from now on; past [`MISSED_MOST`] ranges every fill does.
+    fn note_missed(missed: Vec<(usize, usize)>) {
+        let mut ranges = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        super::join_ranges(&mut ranges, missed);
+        if ranges.len() > MISSED_MOST && !WAIT.swap(true, Relaxed) {
+            tracing::warn!(
+                "fills read ahead missed flights' writes in more than {MISSED_MOST} ranges: every fill waits for flights \
+                 again, as with VICTORY_FILL_WAIT=1"
+            );
+        }
     }
 
     /// A fill reads `len` bytes at `src` ahead of flights that may write
@@ -3151,6 +3235,7 @@ mod fill_ahead {
         }
         COUNT[1].fetch_add(1, Relaxed);
         let mut now = Vec::new();
+        let mut missed = Vec::new();
         for (from, to, read_in) in hits {
             let (a, b) = (from.max(at), to.min(at + new.len()));
             now.clear();
@@ -3162,16 +3247,20 @@ mod fill_ahead {
             }
             let n = COUNT[2].fetch_add(1, Relaxed) + 1;
             let first = now.iter().zip(&new[a - at..b - at]).position(|(x, y)| x != y).unwrap_or(0);
-            if !WAIT.swap(true, Relaxed) {
+            // The first few by name; the frame line counts the rest.
+            if n <= 8 {
                 tracing::warn!(
                     "a fill of upload memory read {} bytes at {from:#x} in frame {read_in} ahead of a flight whose shaders changed \
                      them (first at {:#x}, landed in frame {frame}): the lists of that submission drew with the bytes from before. \
-                     Fills wait for flights again from here on, as with VICTORY_FILL_WAIT=1 ({n} such fills)",
+                     Fills and copies reading those bytes wait for flights from here on ({n} such fills)",
                     to - from,
                     a + first
                 );
             }
-            return;
+            missed.push((from, to));
+        }
+        if !missed.is_empty() {
+            note_missed(missed);
         }
     }
 
@@ -3195,12 +3284,27 @@ mod fill_ahead {
         tracing::info!(
             "fills of upload memory that read title memory flights may write, not waited for (VICTORY_FILL_WAIT=1 waits): {:.1} per \
              frame; {:.1} landings' writes per frame fell in the same 64 KiB as one and were compared with it; fills that read \
-             bytes a flight then changed, since the start: {}{}; {kept} fills kept to check",
+             bytes a flight then changed, since the start: {} ({} ranges where fills wait{}); {kept} fills kept to check",
             ahead as f64 / frames,
             looked as f64 / frames,
             COUNT[2].load(Relaxed),
-            if WAIT.load(Relaxed) { " (fills wait again)" } else { "" }
+            MISSED.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            if WAIT.load(Relaxed) { ", and every fill waits again" } else { "" }
         );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// A miss makes its own bytes wait, not its neighbours'.
+        #[test]
+        fn only_missed_ranges_wait() {
+            let (at, len) = (0x7000_0000_0000_usize, 2048);
+            assert!(super::may_read(at, len));
+            super::note_missed(vec![(at, at + len)]);
+            assert!(!super::may_read(at + 100, 4));
+            assert!(super::may_read(at + len, 64));
+            assert!(super::may_read(at - 64, 64));
+        }
     }
 }
 
@@ -4412,7 +4516,8 @@ impl Host {
                 let _ = prelude.set(self.make_prelude());
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new(allocator),
+                resets: AtomicU32::new(0),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6751,12 +6856,22 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        let every = fresh_allocator_every();
+        if every != 0
+            && self.resets.fetch_add(1, Ordering::Relaxed) % every == every - 1
+            && let Some(host) = host()
+            // SAFETY: plain object creation.
+            && let Ok(fresh) = unsafe { host.device().CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+        {
+            // The old one goes with the memory its biggest recording grew it
+            // to; the list it served has finished (as for the reset below).
+            *allocator = fresh;
+            FRESH_ALLOCATORS.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
+        let reset = unsafe { allocator.Reset().and_then(|()| self.list.Reset(&*allocator, None)) };
+        drop(allocator);
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -7326,6 +7441,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pieces.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -7446,6 +7562,7 @@ impl HostList {
     /// reset.
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    #[track_caller]
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data) = host.upload_buffer(size)?;
         name_frame(&buffer, || format!("list upload {size:#x}"));
@@ -7680,6 +7797,16 @@ impl HostList {
     /// The list's buffers for `crate::indirect::window_check`.
     pub(crate) fn window_check(&self) -> Option<&crate::indirect::WindowCheck> {
         self.window_check.get_or_init(crate::indirect::WindowCheck::new).as_ref()
+    }
+
+    /// Holds `piece`, `bytes` of upload memory of ours a copy of the list
+    /// reads, until the list is reset (counted with the list's own uploads).
+    pub(crate) fn hold_piece(&self, piece: std::sync::Arc<dyn std::any::Any + Send + Sync>, bytes: u64) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(bytes, Ordering::Relaxed);
+        let mut deferred = self.deferred();
+        deferred.upload_bytes += bytes;
+        deferred.pieces.push(piece);
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -8412,7 +8539,9 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let maker = std::panic::Location::caller();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -8451,13 +8580,97 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                note_mapped(data as usize, size, maker, "upload");
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
         }
     }
+}
+
+/// The buffers of ours the CPU maps (upload and shared), by where they are
+/// mapped: the code that made each and its bytes. The process held 8.5 GB
+/// of write-combined memory with nothing to say whose (2026-11-26).
+type Maker = (&'static std::panic::Location<'static>, &'static str, u64);
+static MAPPED: Mutex<Option<std::collections::HashMap<usize, Maker>>> = Mutex::new(None);
+
+/// Whether the census of mapped buffers runs (`VICTORY_MAPPED_CENSUS=1`;
+/// off by default). Its map keeps every buffer ever made whose memory is
+/// still committed, which with the driver keeping freed upload memory is
+/// nearly all of them, and every 30 s it asked `VirtualQuery` about each
+/// under the map's lock: the profile of test12p had 20.9 ms a frame of that
+/// on the submitting thread and 20.7 ms a frame of buffer makers on the
+/// recording threads waiting for the lock (`note_mapped`).
+fn mapped_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_CENSUS").is_some_and(|v| v == "1"))
+}
+
+fn note_mapped(at: usize, size: u64, maker: &'static std::panic::Location<'static>, kind: &'static str) {
+    if !mapped_census_on() {
+        return;
+    }
+    MAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(at, (maker, kind, size));
+}
+
+/// Every 30 s (from the sweep): which mapped buffers are still there (their
+/// memory still committed; one let go has been unmapped), and a line of
+/// their bytes by maker, largest first.
+fn mapped_census() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !mapped_census_on() {
+        return;
+    }
+    let now = now_ms();
+    if now < NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(now + 30_000, Ordering::Relaxed);
+    let mut by: std::collections::HashMap<(String, &str), (u64, u64)> = std::collections::HashMap::new();
+    {
+        let mut all = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(all) = all.as_mut() else {
+            return;
+        };
+        all.retain(|&at, &mut (maker, kind, size)| {
+            // SAFETY: a plain query into a structure of its size.
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let alive = unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0 && m.State == MEM_COMMIT;
+            if alive {
+                let e = by.entry((format!("{}:{}", maker.file().rsplit(['\\', '/']).next().unwrap_or(""), maker.line()), kind)).or_default();
+                e.0 += 1;
+                e.1 += size;
+            }
+            alive
+        });
+    }
+    let mut lines: Vec<_> = by.into_iter().collect();
+    lines.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
+    let total: u64 = lines.iter().map(|(_, (_, b))| b).sum();
+    let top: Vec<String> = lines
+        .iter()
+        .take(10)
+        .map(|((at, kind), (n, bytes))| format!("{kind} {at}: {n} buffers {} MB", bytes >> 20))
+        .collect();
+    tracing::info!(total_mb = total >> 20, "mapped buffers of ours alive, by maker: {}", top.join("; "));
+    tracing::info!(
+        "{}; host lists alive {}, the upload memory they hold {} buffers {} MB; their allocators made new since the start: {} \
+         (VICTORY_FRESH_ALLOCATOR)",
+        crate::texture::census(),
+        ALIVE[0].load(Ordering::Relaxed),
+        ALIVE[6].load(Ordering::Relaxed),
+        ALIVE[7].load(Ordering::Relaxed) >> 20,
+        FRESH_ALLOCATORS.load(Ordering::Relaxed)
+    );
 }
 
 /// The swap chain formats a presented texture can be copied into: its own
@@ -8560,11 +8773,19 @@ impl Meter {
         // dispatch runs; the counter went when the clamp's budget moved to
         // the card's memory.)
         {
-            let [texture_us, slots] = [0, 1].map(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed));
+            let [texture_us, slots, look_us, refresh_us, whole, mirror_ns, copy_ns] =
+                [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed));
             tracing::info!(
-                "the pass over the heap per frame (the frame line's \"heap buffers ... ms\" is both parts): {:.1} ms in its                  pass over textures picked by index; {:.0} buffer slots looked at by its pass over buffer views",
+                "the pass over the heap per frame (the frame line's \"heap buffers ... ms\" is both parts): {:.1} ms in its                  pass over textures picked by index; {:.0} buffer slots looked at by its pass over buffer views in {:.1} ms \
+                 ({:.1} ms making their host slots, {:.1} ms finding their host copies), their host copies refreshed in {:.1} ms \
+                 ({:.1} MB of copies with no write watch taken whole)",
                 texture_us as f64 / 1e3 / frames,
-                slots as f64 / frames
+                slots as f64 / frames,
+                look_us as f64 / 1e3 / frames,
+                mirror_ns as f64 / 1e6 / frames,
+                copy_ns as f64 / 1e6 / frames,
+                refresh_us as f64 / 1e3 / frames,
+                whole as f64 / 1e6 / frames
             );
         }
         crate::shadow::exact_line(frames);
@@ -9058,7 +9279,13 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
-        let (width, height) = (desc.Width as u32, desc.Height);
+        let (mut width, mut height) = (desc.Width as u32, desc.Height);
+        // More than one plane: stacked, if the pass and both its pipelines
+        // can be had; else the largest plane is copied as before.
+        let stack = (layers.len() > 1)
+            .then(layer_pass)
+            .flatten()
+            .filter(|pass| pass.pipeline(format, false).is_some() && pass.pipeline(format, true).is_some());
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -9070,6 +9297,18 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // Stacked planes are drawn at the window's size when it is smaller:
+        // a Series S frame's planes at 3840x2160 shown in a 1280x720 window
+        // cost the card the stacking and the system the scaling of 4K
+        // buffers. (A plain copy needs the source's size.)
+        if stack.is_some() {
+            let mut client = RECT::default();
+            // SAFETY: our window and a rectangle of our own.
+            if unsafe { GetClientRect(p.hwnd, &mut client) }.is_ok() && client.right > 0 && client.bottom > 0 {
+                width = width.min(client.right as u32);
+                height = height.min(client.bottom as u32);
+            }
+        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -9097,12 +9336,6 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state as i32);
-        // More than one plane: stacked, if the pass and both its pipelines
-        // can be had; else the largest plane is copied as before.
-        let stack = (layers.len() > 1)
-            .then(layer_pass)
-            .flatten()
-            .filter(|pass| pass.pipeline(format, false).is_some() && pass.pipeline(format, true).is_some());
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -9508,7 +9741,9 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let maker = std::panic::Location::caller();
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9550,7 +9785,10 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                note_mapped(data as usize, size, maker, "shared");
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None

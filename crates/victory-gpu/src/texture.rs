@@ -36,7 +36,7 @@ pub(crate) struct Staging {
     /// The staging buffer, while there is one: with little free memory it
     /// is let go once its upload has run and made again when the texture
     /// changes ([`lean`]); what was detiled is still known from `last`.
-    buffer: Mutex<Option<Buffer>>,
+    buffer: Mutex<Option<Arc<Buffer>>>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -73,37 +73,148 @@ pub(crate) struct Staging {
     waiting: std::sync::atomic::AtomicU64,
 }
 
-/// A staging buffer, where it is mapped, and its size if it came from the
-/// pool of spare staging buffers and goes back to it ([`staging_buffer`]);
-/// 0: a buffer of its own, released when this is dropped.
-struct Buffer {
+/// A texture's staging: a piece of one of our upload buffers ([`Slab`]), or
+/// a buffer of its own for one over half a slab; where it is mapped, and
+/// where it starts in the buffer (for the copies' footprints). Shared by the
+/// staging and the lists whose copies read it: the piece goes back to its
+/// slab when the last of them lets go.
+pub(crate) struct Buffer {
     resource: ID3D12Resource,
     data: *mut u8,
-    pooled: u64,
+    base: u64,
     /// The bytes counted in `STAGED` for it.
     bytes: u64,
+    /// The slab and the piece (start, size) to give back.
+    piece: Option<(Arc<Slab>, u64, u64)>,
 }
+
+// SAFETY: a D3D12 buffer (free-threaded) and a mapping written only under
+// the staging's `last` lock, or before the piece is handed out.
+unsafe impl Send for Buffer {}
+// SAFETY: as above.
+unsafe impl Sync for Buffer {}
 
 impl Buffer {
     /// A staging buffer of `bytes` (the texture's subresources), all zeros.
-    fn new(bytes: u64) -> Option<Self> {
-        let (resource, data, pooled) = staging_buffer(host()?, bytes)?;
+    fn new(bytes: u64) -> Option<Arc<Self>> {
+        let buffer = Slab::carve(bytes)?;
         STAGED[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        Some(Self { resource, data, pooled, bytes })
+        Some(Arc::new(buffer))
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        STAGED[1].fetch_sub(self.bytes, Relaxed);
-        if self.pooled != 0 {
-            let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-            if all.1 + self.pooled <= spare_most() {
-                all.1 += self.pooled;
-                all.0.entry(self.pooled).or_default().push(Spare(self.resource.clone(), self.data as usize));
-            }
+        STAGED[1].fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        if let Some((slab, at, size)) = self.piece.take() {
+            give_run(&mut slab.free.lock().unwrap_or_else(|e| e.into_inner()), at, size);
         }
+    }
+}
+
+/// One of our upload buffers that texture staging is cut from.
+///
+/// Each texture's staging was an upload buffer of its own, made and let go
+/// (with `VICTORY_STAGING_POOL`, those of up to 8 MiB kept for reuse). The
+/// card's driver keeps what is let go: a Series S run held 6,058 MB of
+/// write-combined upload memory with no staging alive and none held by
+/// lists (2026-11-26, test6), on a PC whose 16 GB were paging. Pieces of a
+/// few buffers of ours, made once and cut again and again, are never let
+/// go, so the memory is what the most staging alive at once needed.
+/// Slabs are kept for the run, however empty they get: test10 let empty
+/// ones go and made new ones seconds later, and with the driver keeping
+/// what is let go that cost memory instead of saving it (4 slabs' worth of
+/// write-combined memory for 2 in use).
+pub(crate) struct Slab {
+    resource: ID3D12Resource,
+    data: usize,
+    /// Free runs (start, size), by start, none touching another.
+    free: Mutex<Vec<(u64, u64)>>,
+}
+
+// SAFETY: a D3D12 buffer and its mapping; the free runs are behind a lock.
+unsafe impl Send for Slab {}
+// SAFETY: as above.
+unsafe impl Sync for Slab {}
+
+/// A slab's bytes, and the grain pieces are cut on (a copy's footprint must
+/// start on 512 bytes).
+const SLAB: u64 = 128 << 20;
+const GRAIN: u64 = 64 << 10;
+
+static SLABS: Mutex<Vec<Arc<Slab>>> = Mutex::new(Vec::new());
+
+impl Slab {
+    /// A staging buffer of `bytes`, zeroed (levels not there yet must read
+    /// as zeros): a piece of a slab with room, else of a new slab; one over
+    /// half a slab is a buffer of its own.
+    fn carve(bytes: u64) -> Option<Buffer> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let host = host()?;
+        let size = bytes.max(1).next_multiple_of(GRAIN);
+        if size > SLAB / 2 {
+            SPARE_STATS[1].fetch_add(1, Relaxed);
+            let (resource, data) = host.upload_buffer(bytes)?;
+            return Some(Buffer { resource, data, base: 0, bytes, piece: None });
+        }
+        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let found = slabs.iter().find_map(|s| {
+            let at = take_run(&mut s.free.lock().unwrap_or_else(|e| e.into_inner()), size)?;
+            Some((s.clone(), at))
+        });
+        let (slab, at) = match found {
+            Some(found) => {
+                SPARE_STATS[0].fetch_add(1, Relaxed);
+                found
+            }
+            None => {
+                let (resource, data) = host.upload_buffer(SLAB)?;
+                let slab = Arc::new(Slab { resource, data: data as usize, free: Mutex::new(vec![(0, SLAB)]) });
+                let at = take_run(&mut slab.free.lock().unwrap_or_else(|e| e.into_inner()), size)?;
+                slabs.push(slab.clone());
+                SPARE_STATS[1].fetch_add(1, Relaxed);
+                tracing::info!(slabs = slabs.len(), mb = (slabs.len() as u64 * SLAB) >> 20, "texture staging: another upload slab of ours");
+                (slab, at)
+            }
+        };
+        drop(slabs);
+        let data = (slab.data + at as usize) as *mut u8;
+        // SAFETY: the piece's own bytes of the slab's mapping, which nothing
+        // else holds now.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        Some(Buffer {
+            resource: slab.resource.clone(),
+            data,
+            base: at,
+            bytes,
+            piece: Some((slab, at, size)),
+        })
+    }
+}
+
+/// Takes `size` bytes from the first free run that holds them: its start.
+fn take_run(free: &mut Vec<(u64, u64)>, size: u64) -> Option<u64> {
+    let i = free.iter().position(|&(_, len)| len >= size)?;
+    let (at, len) = free[i];
+    if len == size {
+        free.remove(i);
+    } else {
+        free[i] = (at + size, len - size);
+    }
+    Some(at)
+}
+
+/// Gives `[at, at + size)` back to the free runs, joined to those it touches.
+fn give_run(free: &mut Vec<(u64, u64)>, at: u64, size: u64) {
+    let i = free.partition_point(|&(start, _)| start < at);
+    free.insert(i, (at, size));
+    if i + 1 < free.len() && free[i].0 + free[i].1 == free[i + 1].0 {
+        free[i].1 += free[i + 1].1;
+        free.remove(i + 1);
+    }
+    if i > 0 && free[i - 1].0 + free[i - 1].1 == free[i].0 {
+        free[i - 1].1 += free[i].1;
+        free.remove(i);
     }
 }
 
@@ -118,98 +229,10 @@ fn lean() -> bool {
         && crate::host::available_physical_ram().is_some_and(|free| free < 4 << 30)
 }
 
-/// A staging buffer nothing holds: the buffer and where it is mapped.
-struct Spare(ID3D12Resource, usize);
-
-// SAFETY: a D3D12 buffer and its mapping, touched by nobody while it is
-// spare.
-unsafe impl Send for Spare {}
-
-/// Spare staging buffers by size (a power of two), and their bytes in all.
-static SPARE: Mutex<(std::collections::BTreeMap<u64, Vec<Spare>>, u64)> =
-    Mutex::new((std::collections::BTreeMap::new(), 0));
-/// The most bytes kept spare, and the largest buffer that is pooled.
-const SPARE_MOST: (u64, u64) = (256 << 20, 8 << 20);
-/// Staging buffers taken from the spare ones, and made, since the start.
+/// Staging buffers cut from a slab that had room, and buffers made (slabs,
+/// and staging over half a slab), since the start: the frame log's
+/// "staging N made M reused".
 pub(crate) static SPARE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-/// A mapped upload buffer of `total` bytes for a texture's staging, all
-/// zeros, and its pool size (0: not pooled).
-///
-/// Every texture the title streams in got a buffer of its own from the
-/// host and gave it back when its staging went: about a quarter of a
-/// millisecond to make (run 213's profile: 25 ms a frame on the recording
-/// threads for some 100 uploads, most of it the graphics kernel waiting)
-/// and more to free on the thread that submits. A streaming burst is 200
-/// to 500 uploads in a frame (run 222), and those are the frames that
-/// dip. Buffers of up to 8 MiB are now kept by size and used again,
-/// zeroed as a new one is (levels not there yet must read as zeros).
-/// `VICTORY_STAGING_POOL=0`: made and freed each time, as before.
-/// `VICTORY_STAGING_POOL=alt`: twenty seconds with the pool, twenty
-/// without, in turn, each change said in the log: a buffer made without
-/// is freed as before, and the spare ones wait for the next turn.
-/// `VICTORY_STAGING_POOL_MB`: the most kept spare (256 unless said).
-fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
-    let size = total.max(64 << 10).next_power_of_two();
-    if size > SPARE_MOST.1 || !staging_pool() {
-        // (Counted as made: the frame log's "staging N made" is then the
-        // buffers of a run without the pool too.)
-        SPARE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return host.upload_buffer(total).map(|(buffer, data)| (buffer, data, 0));
-    }
-    let spare = {
-        let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = all.0.get_mut(&size).and_then(Vec::pop);
-        if taken.is_some() {
-            all.1 -= size;
-        }
-        taken
-    };
-    if let Some(Spare(buffer, data)) = spare {
-        SPARE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: the buffer's own mapping, `size` bytes, which nothing
-        // else holds.
-        unsafe { std::ptr::write_bytes(data as *mut u8, 0, total as usize) };
-        return Some((buffer, data as *mut u8, size));
-    }
-    SPARE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    host.upload_buffer(size).map(|(buffer, data)| (buffer, data, size))
-}
-
-/// Whether staging buffers are taken from and returned to the spare ones
-/// now (`VICTORY_STAGING_POOL`).
-fn staging_pool() -> bool {
-    /// 0 off, 1 on, 2 in turn.
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_STAGING_POOL").as_deref() {
-        Ok("0") => 0,
-        Ok("alt") => 2,
-        _ => 1,
-    }) {
-        0 => false,
-        1 => true,
-        _ => {
-            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
-            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
-                tracing::info!(
-                    "texture staging buffers are taken from the spare ones from now (VICTORY_STAGING_POOL=alt): {}",
-                    if on { "ON" } else { "off, made and freed each time" }
-                );
-            }
-            on
-        }
-    }
-}
-
-/// The most bytes of staging buffers kept spare (`VICTORY_STAGING_POOL_MB`).
-fn spare_most() -> u64 {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_STAGING_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(SPARE_MOST.0, |mb| mb << 20)
-    })
-}
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
 /// (memory not watched), or the write-watch asking it was detiled after.
@@ -625,6 +648,50 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// For the census of mapped buffers (`crate::host`): staging buffers alive
+/// in all, and those of the textures in the table by why the release under
+/// little memory ([`lean`]) passes them over. The rest of the bytes belong
+/// to stagings only lists hold (uploads recorded, the slot let go).
+pub(crate) fn census() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut c = [0u64; 7];
+    {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        for s in map.as_ref().into_iter().flat_map(|m| m.values()) {
+            let Some(bytes) = s.buffer.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.bytes) else {
+                continue;
+            };
+            c[0] += 1;
+            c[1] += bytes;
+            if !s.uploaded.load(Relaxed) {
+                c[2] += bytes;
+            } else if s.dirty.load(Relaxed) {
+                c[3] += bytes;
+            } else if s.waiting.load(Relaxed) != 0 {
+                c[4] += bytes;
+            } else {
+                c[5] += bytes;
+            }
+            if s.on_demand {
+                c[6] += bytes;
+            }
+        }
+    }
+    let mb = |b: u64| b >> 20;
+    format!(
+        "staging buffers alive {} MB; in the table {} with a buffer {} MB (never uploaded {}, detiled since {}, a level waiting {}, free to go {}; levels on demand {} MB); held by lists only {} MB",
+        mb(STAGED[1].load(Relaxed)),
+        c[0],
+        mb(c[1]),
+        mb(c[2]),
+        mb(c[3]),
+        mb(c[4]),
+        mb(c[5]),
+        mb(c[6]),
+        mb(STAGED[1].load(Relaxed).saturating_sub(c[1])),
+    )
+}
+
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
@@ -794,8 +861,9 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         return;
     };
     // The copies below name the buffer without holding it, and it may be
-    // let go before this list runs (`Staging::let_buffer_go`).
-    list.keep(&buffer);
+    // let go before this list runs (`Staging::let_buffer_go`): the list
+    // holds the piece, which goes back to its slab when the list is reset.
+    list.hold_piece(buffer.clone(), staging.bytes);
     const COPY_DEST: u32 = 0x400;
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging buffer lives as long as `staging`, which the deferred
@@ -805,7 +873,7 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
-            let (gpu, d) = unsafe { (buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
+            let (gpu, d) = unsafe { (buffer.resource.GetGPUVirtualAddress() + buffer.base, texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -838,10 +906,14 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            pResource: unsafe { std::mem::transmute_copy(&buffer.resource) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: *footprint,
+                // The piece starts `base` into its slab (512-aligned).
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: footprint.Offset + buffer.base,
+                    Footprint: footprint.Footprint,
+                },
             },
         };
         // SAFETY: an open list; both locations name live resources.
@@ -1056,28 +1128,29 @@ impl Staging {
     /// (the last one let go: [`lean`]) is all zeros, so what was detiled is
     /// forgotten: the refresh at the list's submission detiles all of it
     /// before the copy runs.
-    fn upload_buffer(&self) -> Option<ID3D12Resource> {
-        let (resource, made) = {
+    fn upload_buffer(&self) -> Option<Arc<Buffer>> {
+        let (buffer, made) = {
             let mut buffer = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
             let made = buffer.is_none();
             if made {
                 *buffer = Buffer::new(self.bytes);
             }
-            (buffer.as_ref()?.resource.clone(), made)
+            (buffer.as_ref()?.clone(), made)
         };
         // After the buffer's lock: `detile` takes `last`'s first.
         if made {
             self.forget();
         }
-        Some(resource)
+        Some(buffer)
     }
 
     /// Lets the staging buffer go if its upload has run and no held level
     /// waits for the card's room; returns its bytes. Lists still naming the
     /// texture need not have been reset: one that recorded a copy from the
-    /// buffer keeps the buffer itself ([`upload`]), and nothing writes it
-    /// again. (Waiting for no list to name it let one buffer go a second:
-    /// the lists of the frames before keep the textures they drew.)
+    /// buffer holds its piece ([`upload`]), which goes back to its slab only
+    /// when they let go too. (Waiting for no list to name it let one buffer
+    /// go a second: the lists of the frames before keep the textures they
+    /// drew.)
     fn let_buffer_go(&self) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
         let done = self.uploaded.load(Relaxed) && !self.dirty.load(Relaxed) && self.waiting.load(Relaxed) == 0;
@@ -1085,11 +1158,7 @@ impl Staging {
             return 0;
         }
         let gone = self.buffer.lock().unwrap_or_else(|e| e.into_inner()).take();
-        gone.map_or(0, |mut b| {
-            // Not back to the spare ones: a list kept may still copy from it.
-            b.pooled = 0;
-            b.bytes
-        })
+        gone.map_or(0, |b| b.bytes)
     }
 
     /// Forgets what the staging buffer was last filled from: the next
@@ -1613,13 +1682,8 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
             Some(&mut total),
         );
     }
+    // Not named: a piece of a slab other textures share.
     let buffer = Buffer::new(total)?;
-    crate::host::name_frame(&buffer.resource, || {
-        format!(
-            "staging of {resource:?} {}x{}x{} f{}",
-            d.Width, d.Height, d.DepthOrArraySize, d.Format.0
-        )
-    });
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
@@ -1643,6 +1707,40 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::{give_run, take_run};
+
+    /// Pieces come from the first run that holds them, and given back in
+    /// any order they join again into the slab's one run.
+    #[test]
+    fn pieces_given_back_join_into_one_run() {
+        let mut free = vec![(0, 100)];
+        let a = take_run(&mut free, 30).unwrap();
+        let b = take_run(&mut free, 30).unwrap();
+        let c = take_run(&mut free, 40).unwrap();
+        assert_eq!((a, b, c), (0, 30, 60));
+        assert!(free.is_empty());
+        assert_eq!(take_run(&mut free, 1), None);
+        give_run(&mut free, b, 30);
+        assert_eq!(free, vec![(30, 30)]);
+        // Too big for the hole: none.
+        assert_eq!(take_run(&mut free, 31), None);
+        give_run(&mut free, c, 40);
+        assert_eq!(free, vec![(30, 70)]);
+        give_run(&mut free, a, 30);
+        assert_eq!(free, vec![(0, 100)]);
+        // A hole between two taken pieces joins neither.
+        let x = take_run(&mut free, 10).unwrap();
+        let y = take_run(&mut free, 10).unwrap();
+        let _z = take_run(&mut free, 10).unwrap();
+        give_run(&mut free, y, 10);
+        assert_eq!(free, vec![(10, 10), (30, 70)]);
+        give_run(&mut free, x, 10);
+        assert_eq!(free, vec![(0, 20), (30, 70)]);
+    }
 }
 
 #[cfg(test)]

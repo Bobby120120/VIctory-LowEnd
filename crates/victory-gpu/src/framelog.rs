@@ -540,10 +540,12 @@ const LONG_MOST: usize = 8;
 /// A frame ends: called at the end of the title's present call, on the
 /// thread that made it.
 pub fn frame() {
+    // The card meter's pairs are read here with the frame log off too
+    // (`VICTORY_CARD_METER=1` alone timed lists and never read them).
+    crate::cardmeter::collect();
     if !on() {
         return;
     }
-    crate::cardmeter::collect();
     add(T::RenderLooks, 1);
     if on_slow_core() {
         add(T::RenderSlow, 1);
