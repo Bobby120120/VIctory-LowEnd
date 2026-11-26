@@ -85,15 +85,26 @@ thread_local! {
 /// that picks its sources by index: whatever was not on the card then was
 /// baked as nothing, once, for the run. On the console a texture is there
 /// when its bytes are.
-fn early_budgets() -> (u64, u64) {
-    static MS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+fn early_budgets() -> (u64, u64, u64) {
+    static MS: std::sync::OnceLock<(u64, u64, u64)> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
         let ms = |name: &str, default: u64| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
         };
-        (ms("VICTORY_EARLY_TEXTURES_MS", 12), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
+        (
+            ms("VICTORY_EARLY_TEXTURES_MS", 12),
+            ms("VICTORY_BAKE_TEXTURES_MS", 1500),
+            ms("VICTORY_LOADING_TEXTURES_MS", 100),
+        )
     })
 }
+
+/// Draws in a frame below which the next frame's early pass takes the
+/// loading budget ([`early_budgets`], `VICTORY_LOADING_TEXTURES_MS`, 100;
+/// 0: the early budget, as before). Loading screens draw some 10 a frame at
+/// 33 ms with the pass idle while 1,800-3,200 slots waited (2026-11-26);
+/// the world draws thousands, and its frames keep the 12 ms.
+const LOADING_DRAWS: u64 = 300;
 
 /// The pixel shaders of the title's decoration bake (the title:
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
@@ -102,9 +113,9 @@ fn early_budgets() -> (u64, u64) {
 const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
 
-/// Since the start: early runs of the texture pass, and those of them
-/// made for a bake draw.
-pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Since the start: early runs of the texture pass, those of them made for
+/// a bake draw, and those with the loading budget.
+pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Whether a buffer range a shader names through an unordered access view
 /// is given to shaders as written (snapshot before the submission, compare
@@ -1700,8 +1711,8 @@ impl State {
     /// title's bake programs. The uploads are recorded into `list` ahead
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
-        let (early_ms, bake_ms) = early_budgets();
-        if compute || (early_ms == 0 && bake_ms == 0) {
+        let (early_ms, bake_ms, loading_ms) = early_budgets();
+        if compute || (early_ms == 0 && bake_ms == 0 && loading_ms == 0) {
             return;
         }
         let bake = bake_ms > 0
@@ -1710,15 +1721,32 @@ impl State {
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
+        // Draws of this frame so far, and of the frame before.
+        static DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
         let frame = crate::frame::current();
         let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
+            DRAWS[1].store(DRAWS[0].swap(0, Ordering::Relaxed), Ordering::Relaxed);
         }
+        DRAWS[0].fetch_add(1, Ordering::Relaxed);
+        let loading = loading_ms > 0 && DRAWS[1].load(Ordering::Relaxed) < LOADING_DRAWS;
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
+        } else if first && loading {
+            let n = EARLY_TEXTURE_PASSES[2].fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    frame,
+                    passes = n,
+                    due_at_the_last_pass = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
+                    uploaded_so_far = HEAP_TEXTURES.load(Ordering::Relaxed),
+                    "a loading frame: textures picked by index get the loading budget (VICTORY_LOADING_TEXTURES_MS)"
+                );
+            }
+            (loading_ms, 192 << 20)
         } else if first && early_ms > 0 {
             (early_ms, 64 << 20)
         } else {
