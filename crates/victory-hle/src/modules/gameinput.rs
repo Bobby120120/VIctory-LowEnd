@@ -1132,8 +1132,69 @@ mod host {
         empty_until: [Option<Instant>; PADS],
     }
 
+    /// A DualShock 4's report as a console pad: Cross A, Circle B, Square X,
+    /// Triangle Y, Options Menu, Share and the touchpad's click View.
+    pub(super) fn convert_dualshock(r: &crate::modules::dualshock::Report) -> PadState {
+        use crate::modules::dualshock as ds;
+        const MAP: [(u16, u32); 11] = [
+            (ds::CROSS, A),
+            (ds::CIRCLE, B),
+            (ds::SQUARE, X),
+            (ds::TRIANGLE, Y),
+            (ds::L1, LEFT_SHOULDER),
+            (ds::R1, RIGHT_SHOULDER),
+            (ds::OPTIONS, MENU),
+            (ds::SHARE, VIEW),
+            (ds::TOUCHPAD, VIEW),
+            (ds::L3, LEFT_STICK),
+            (ds::R3, RIGHT_STICK),
+        ];
+        let mut buttons = MAP.iter().filter(|(ds, _)| r.buttons & ds != 0).fold(0, |all, (_, bit)| all | bit);
+        // The hat: 0 up, clockwise, 7 up-left.
+        for (directions, bit) in [([7, 0, 1], UP), ([1, 2, 3], RIGHT), ([3, 4, 5], DOWN), ([5, 6, 7], LEFT)] {
+            if directions.contains(&r.hat) {
+                buttons |= bit;
+            }
+        }
+        let axis = |v: u8| ((f32::from(v) - 128.0) / 127.0).clamp(-1.0, 1.0);
+        PadState {
+            buttons,
+            left_trigger: f32::from(r.triggers[0]) / 255.0,
+            right_trigger: f32::from(r.triggers[1]) / 255.0,
+            left_x: axis(r.sticks[0]),
+            // Its y runs down; the console's up.
+            left_y: -axis(r.sticks[1]),
+            right_x: axis(r.sticks[2]),
+            right_y: -axis(r.sticks[3]),
+        }
+    }
+
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let pad = self.xinput_pad(slot);
+            // No XInput pad first: a DualShock 4 there, if one is connected.
+            if pad.is_none() && slot == 0 {
+                return crate::modules::dualshock::latest().map(|r| convert_dualshock(&r));
+            }
+            pad
+        }
+
+        fn keys(&mut self) -> Vec<KeyState> {
+            Self::keys_now()
+        }
+
+        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            let speeds = XINPUT_VIBRATION {
+                wLeftMotorSpeed: low,
+                wRightMotorSpeed: high,
+            };
+            // SAFETY: a valid vibration; an empty slot just fails.
+            unsafe { XInputSetState(slot as u32, &speeds) };
+        }
+    }
+
+    impl Host {
+        fn xinput_pad(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1161,7 +1222,7 @@ mod host {
             Some(pad)
         }
 
-        fn keys(&mut self) -> Vec<KeyState> {
+        fn keys_now() -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
@@ -1186,15 +1247,6 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
-        }
-
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
         }
     }
 
@@ -1245,6 +1297,25 @@ mod host {
             GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
             process == GetCurrentProcessId()
         }
+    }
+
+    #[test]
+    fn dualshock_reports_convert_to_console_pads() {
+        use crate::modules::dualshock::{CROSS, OPTIONS, Report, TOUCHPAD};
+        let r = Report {
+            sticks: [0, 0, 255, 128],
+            triggers: [255, 0],
+            hat: 1, // up-right
+            buttons: CROSS | OPTIONS | TOUCHPAD,
+        };
+        let pad = convert_dualshock(&r);
+        assert_eq!(pad.buttons, A | MENU | VIEW | UP | RIGHT);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
+        // Full left and full up; the right stick full right, y centred.
+        assert_eq!((pad.left_x, pad.left_y), (-1.0, 1.0));
+        assert_eq!(pad.right_x, 1.0);
+        assert!(pad.right_y.abs() < 0.01);
+        assert_eq!(convert_dualshock(&Report { hat: 8, ..r }).buttons, A | MENU | VIEW);
     }
 
     #[test]

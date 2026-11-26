@@ -538,6 +538,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
+                    keep_refused(&format!("{shaders:?}"), &code_bytes(&code(0)), &root_blob);
                     return None;
                 }
             };
@@ -919,6 +920,27 @@ fn mesh_pipeline(
 }
 
 /// The bytes of shader code (none for an absent stage).
+/// Keeps a compute shader the host refused, as translated, and its root
+/// signature, in `refused` beside the pipeline library, for the SDK's
+/// validator (`dxc -dumpbin`): six of them in a Series S run, where a
+/// character's skin and some objects drew black (2026-11-26). Each once.
+fn keep_refused(shaders: &str, dxil: &[u8], root: &[u8]) {
+    let Some(dir) = super::library::dir().map(|d| d.join("refused")) else {
+        return;
+    };
+    let name: String = shaders.chars().filter(char::is_ascii_hexdigit).collect();
+    let name = &name[name.len().saturating_sub(16)..];
+    let path = dir.join(format!("{name}.dxil"));
+    if path.exists() || std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let kept = std::fs::write(&path, dxil).and_then(|()| std::fs::write(path.with_extension("rootsig"), root));
+    match kept {
+        Ok(()) => tracing::info!(path = %path.display(), "a refused shader kept for the validator"),
+        Err(e) => tracing::warn!(error = %e, "a refused shader could not be kept"),
+    }
+}
+
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
