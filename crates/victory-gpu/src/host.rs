@@ -8798,20 +8798,262 @@ impl Meter {
     }
 }
 
+/// The pass that stacks a present's planes in the window as the console's
+/// display does: each stretched over the whole picture, the first at the
+/// bottom and each later one over it by its alpha (premultiplied;
+/// `VICTORY_LAYER_BLEND=straight`: by its alpha as it stands). A Series S
+/// frame is two planes, the world at 1920x1080 and the menus, loading
+/// screens and HUD at 3840x2160 over it; only the first was shown, black
+/// (2026-11-26).
+/// shortcut: every plane covers the whole picture (both Series S planes
+/// are placed at 0,0 to 1,1); honour each plane's placement and source
+/// rectangle if a title places one elsewhere.
+const LAYER_CORNERS: &str = r#"
+struct Corner { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+Corner corner(uint i : SV_VertexID) {
+    Corner c;
+    c.uv = float2(float(i & 1) * 2.0, float(i >> 1) * 2.0);
+    c.p = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
+    return c;
+}
+"#;
+const LAYER_SHADE: &str = r#"
+#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
+Texture2D<float4> layer : register(t0);
+SamplerState stretch : register(s0);
+[RootSignature(RS)]
+float4 shade(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    return layer.Sample(stretch, uv);
+}
+"#;
+
+/// Views of planes the pass reads, a ring: two a frame, read when the
+/// present's list runs, far fewer frames in the air than this.
+const LAYER_VIEWS: u32 = 64;
+
+/// The pass's view ring and its pipelines, by back-buffer format and
+/// whether the plane goes over another (`None`: the host refused).
+struct LayerPass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    made: Mutex<Vec<((i32, bool), Option<PlanePipeline>)>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for LayerPass {}
+// SAFETY: as above.
+unsafe impl Sync for LayerPass {}
+
+fn layer_pass() -> Option<&'static LayerPass> {
+    static PASS: OnceLock<Option<LayerPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let host = host()?;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain heap creation and queries.
+        unsafe {
+            let views: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: LAYER_VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            Some(LayerPass {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: host.device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                made: Mutex::default(),
+            })
+        }
+    })
+    .as_ref()
+}
+
+impl LayerPass {
+    fn pipeline(&self, format: DXGI_FORMAT, over: bool) -> Option<PlanePipeline> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == (format.0, over)) {
+            return pipeline.clone();
+        }
+        let pipeline = match Self::make(format, over) {
+            Ok(pipeline) => Some(pipeline),
+            Err(e) => {
+                tracing::warn!(error = %e, format = format.0, over, "no pipeline to stack a present's planes");
+                None
+            }
+        };
+        made.push(((format.0, over), pipeline.clone()));
+        pipeline
+    }
+
+    fn make(format: DXGI_FORMAT, over: bool) -> windows::core::Result<PlanePipeline> {
+        use windows::core::s;
+        let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+        let vs = compile(LAYER_CORNERS, s!("corner"), s!("vs_5_1"))?;
+        let ps = compile(LAYER_SHADE, s!("shade"), s!("ps_5_1"))?;
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
+        static STRAIGHT: OnceLock<bool> = OnceLock::new();
+        let straight = *STRAIGHT.get_or_init(|| std::env::var("VICTORY_LAYER_BLEND").is_ok_and(|v| v == "straight"));
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: over.into(),
+            SrcBlend: if straight { D3D12_BLEND_SRC_ALPHA } else { D3D12_BLEND_ONE },
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            ..Default::default()
+        };
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[0] = format;
+        // SAFETY: the root signature is inside the pixel shader; the
+        // description points at live data and never releases its pointer.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs[..]),
+                PS: code(&ps[..]),
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: formats,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+            Ok((root, pipeline))
+        }
+    }
+
+    /// Records into `list` the planes `layers` (each readable by pixel
+    /// shaders) stretched over `back` (a render target of `width` by
+    /// `height` in `format`), first to last. False if a pipeline is
+    /// missing: then nothing was recorded.
+    fn record(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        (width, height, format): (u32, u32, DXGI_FORMAT),
+        layers: &[&ID3D12Resource],
+    ) -> bool {
+        let (Some(host), Some(under), Some(over)) =
+            (host(), self.pipeline(format, false), self.pipeline(format, true))
+        else {
+            return false;
+        };
+        let target = host.rtv(Some(back), None);
+        // SAFETY: an open list; slots of our heap; live resources and objects.
+        unsafe {
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetGraphicsRootSignature(&under.0);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            for (i, layer) in layers.iter().enumerate() {
+                let d = layer.GetDesc();
+                // A typeless plane is read in its family's plain format.
+                let view_format = DXGI_FORMAT(match d.Format.0 {
+                    27 => 28,
+                    23 => 24,
+                    9 => 10,
+                    90 => 87,
+                    typed => typed,
+                });
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: view_format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                let slot = self.next.fetch_add(1, Ordering::Relaxed) % LAYER_VIEWS;
+                host.device.CreateShaderResourceView(
+                    *layer,
+                    Some(&view),
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: self.cpu + (slot * self.step) as usize,
+                    },
+                );
+                list.SetPipelineState(if i == 0 { &under.1 } else { &over.1 });
+                list.SetGraphicsRootDescriptorTable(
+                    0,
+                    D3D12_GPU_DESCRIPTOR_HANDLE {
+                        ptr: self.gpu + u64::from(slot * self.step),
+                    },
+                );
+                list.DrawInstanced(3, 1, 0, 0);
+            }
+        }
+        true
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
     /// shown; else, in diagnostics builds, whether the frame was black.
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+        self.present_layers(&[(texture, state)], frame)
+    }
+
+    /// Shows the planes `layers` (host textures and the host states they
+    /// are in and stay in) stacked in the window ([`LayerPass`]): one is
+    /// copied as it is, as [`Host::present`] does.
+    pub(crate) fn present_layers(&self, layers: &[(&ID3D12Resource, u32)], frame: u64) -> Option<bool> {
         let showing = std::time::Instant::now();
-        let shown = self.present_now(texture, state, frame);
+        let shown = self.present_now(layers, frame);
         crate::framelog::add(crate::framelog::T::PresentShowUs, showing.elapsed().as_micros() as u64);
         shown
     }
 
-    fn present_now(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        // SAFETY: a live resource.
-        let desc = unsafe { texture.GetDesc() };
+    fn present_now(&self, layers: &[(&ID3D12Resource, u32)], frame: u64) -> Option<bool> {
+        // The window takes the size and format of the largest plane.
+        // SAFETY: live resources.
+        let (texture, state, desc) = layers
+            .iter()
+            .map(|&(t, s)| (t, s, unsafe { t.GetDesc() }))
+            .max_by_key(|(_, _, d)| d.Width * u64::from(d.Height))?;
         let Some(format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
@@ -8855,6 +9097,12 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state as i32);
+        // More than one plane: stacked, if the pass and both its pipelines
+        // can be had; else the largest plane is copied as before.
+        let stack = (layers.len() > 1)
+            .then(layer_pass)
+            .flatten()
+            .filter(|pass| pass.pipeline(format, false).is_some() && pass.pipeline(format, true).is_some());
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -8885,34 +9133,63 @@ impl Host {
             };
             copy.reset();
             let list = &copy.list;
-            list.ResourceBarrier(&[
-                transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ),
-            ]);
-            list.CopyResource(&back, texture);
+            match stack {
+                None => {
+                    list.ResourceBarrier(&[
+                        transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ]);
+                    list.CopyResource(&back, texture);
+                }
+                Some(pass) => {
+                    // Planes readable by pixel shaders while they are drawn,
+                    // then back in the states they came in; the back buffer
+                    // a render target, then a copy destination for the box.
+                    let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    let moved: Vec<_> = layers
+                        .iter()
+                        .map(|&(t, s)| (t, D3D12_RESOURCE_STATES(s as i32)))
+                        .filter(|&(_, s)| s != read)
+                        .collect();
+                    let mut barriers: Vec<_> = moved.iter().map(|&(t, s)| transition(t, s, read)).collect();
+                    barriers.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                    list.ResourceBarrier(&barriers);
+                    let planes: Vec<&ID3D12Resource> = layers.iter().map(|l| l.0).collect();
+                    pass.record(list, &back, (width, height, format), &planes);
+                    let mut barriers: Vec<_> = moved.iter().map(|&(t, s)| transition(t, read, s)).collect();
+                    barriers.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
+                    list.ResourceBarrier(&barriers);
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::info!(planes = layers.len(), width, height, frame, "a present's planes stacked in the window, the first at the bottom");
+                    });
+                }
+            }
             // The frame rate, into the corner of what is shown (not of the
             // title's own frame, which the lines below read back).
             crate::fpsbox::draw(self, list, &back, (width, height, format));
+            // (A stacked frame's planes are not in the copy-source state.)
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = (stack.is_none() && crate::capture::wanted(frame))
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+            let probe = if slot.is_some() || stack.is_some() {
+                None
+            } else {
+                crate::capture::probe(&self.device, list, texture)
+            };
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
-            list.ResourceBarrier(&[
-                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                ),
-            ]);
+            let mut barriers = vec![transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)];
+            if stack.is_none() {
+                barriers.push(transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state));
+            }
+            list.ResourceBarrier(&barriers);
             copy.close();
             match slot {
                 Some(i) => {

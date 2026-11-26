@@ -145,8 +145,13 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     if crate::capture::wanted(frame) || crate::capture::listed(frame) {
         return false;
     }
+    // A frame of several planes is stacked the old way.
+    let shown = shown_planes(planes);
+    if shown.len() != 1 {
+        return false;
+    }
     // SAFETY: the title passes `planes` plane descriptions.
-    let Some(plane) = (unsafe { shown_plane(planes, plane_parameters).as_ref() }) else {
+    let Some(plane) = (unsafe { plane_at(plane_parameters, shown.start).as_ref() }) else {
         return false;
     };
     if plane.count == 0 || plane.resources.is_null() {
@@ -1281,22 +1286,32 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// The plane shown in the window: the first, or the one
-/// `VICTORY_PRESENT_PLANE` names (from 0) where the present has that many.
-/// The title's plane parameters lie 72 bytes apart ([`log_planes`]).
-fn shown_plane(planes: u32, parameters: *const Plane) -> *const Plane {
-    static WANTED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let wanted = *WANTED.get_or_init(|| {
-        std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-    });
-    let index = wanted.min(planes.saturating_sub(1)) as usize;
-    parameters.cast::<u8>().wrapping_add(72 * index).cast()
+/// The planes shown in the window, stacked (`Host::present_layers`): all of
+/// them (four at most), or the one `VICTORY_PRESENT_PLANE` names (from 0)
+/// where the present has that many.
+fn shown_planes(planes: u32) -> std::ops::Range<u32> {
+    static WANTED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let wanted = *WANTED.get_or_init(|| std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.trim().parse().ok()));
+    match wanted {
+        Some(w) => {
+            let index = w.min(planes.saturating_sub(1));
+            index..index + 1
+        }
+        None => 0..planes.min(4),
+    }
 }
 
-/// Shows one plane's first resource in our window ([`shown_plane`]).
+/// Plane `index` of the title's plane parameters, which lie 72 bytes apart
+/// ([`log_planes`]).
+fn plane_at(parameters: *const Plane, index: u32) -> *const Plane {
+    parameters.cast::<u8>().wrapping_add(72 * index as usize).cast()
+}
+
+/// Shows the planes' first resources in our window, stacked
+/// ([`shown_planes`]).
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// shortcut: one resource a plane, each stretched over the window, the
+/// sources expected in the common state.
 extern "system" fn present(
     this: This,
     planes: u32,
@@ -1405,25 +1420,38 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     log_planes(planes, plane_parameters);
     #[cfg(windows)]
     if !sent_behind
-        && planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { shown_plane(planes, plane_parameters).as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
+        && !plane_parameters.is_null()
         && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
-        crate::resource::host_transition(resource, state);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        // Each shown plane's first resource that has a host copy, in order,
+        // and the state the lists recorded so far leave it in (looked at,
+        // not changed: the present puts it back in that state).
+        let mut layers = Vec::new();
+        for index in shown_planes(planes) {
+            // SAFETY: the title passes `planes` plane descriptions.
+            let Some(plane) = (unsafe { plane_at(plane_parameters, index).as_ref() }) else {
+                continue;
+            };
+            if plane.count == 0 || plane.resources.is_null() {
+                continue;
+            }
+            // SAFETY: the plane lists `count` resources.
+            let resource = unsafe { *plane.resources };
+            let Some(texture) = crate::resource::host_resource(resource) else {
+                continue;
+            };
+            let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+            crate::resource::host_transition(resource, state);
+            layers.push((resource, texture, state));
+        }
+        if !layers.is_empty() {
+            let shown = host.present_layers(&layers.iter().map(|&(_, t, s)| (t, s)).collect::<Vec<_>>(), frame);
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, layers[0].0, layers[0].2, shown);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = shown;
+        }
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
