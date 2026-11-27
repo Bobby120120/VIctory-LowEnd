@@ -1374,8 +1374,24 @@ fn pooled(n: usize) -> Vec<u8> {
 
 /// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
 /// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// With under 2 GiB of the PC's memory free, up to 64 MiB in all and none
+/// over it: a kept buffer saves page faults, which cost less than the
+/// paging it causes then (test19: 0.7 GB free, 3,900 pages read back a
+/// second, and every snapshot buffer kept is memory in use).
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
+    const KEPT_LOW: usize = 64 << 20;
+    // Asked of the system at most twice a second (this runs for every
+    // landing of every copy).
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static LOW: AtomicU8 = AtomicU8::new(0);
+    let now = crate::host::now_ms();
+    if now >= ASKED.load(Ordering::Relaxed) + 500 {
+        ASKED.store(now, Ordering::Relaxed);
+        let low = crate::host::available_physical_ram().is_some_and(|free| free < 2 << 30);
+        LOW.store(u8::from(low), Ordering::Relaxed);
+    }
+    let low = LOW.load(Ordering::Relaxed) != 0;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
@@ -1384,7 +1400,7 @@ fn give_back(v: Vec<u8>) {
     pool.retain(|v| {
         seen += 1;
         total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
+        if low { total <= KEPT_LOW } else { seen == 1 || total <= KEPT }
     });
 }
 
@@ -2669,6 +2685,32 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // Every 30 s: the windows alive, and of them the ones nothing asked
+        // for lately that only a descriptor slot still holds (the copy
+        // stays for a slot that may be read): what a smaller hold would
+        // give back.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let now = crate::host::now_ms();
+        if now >= SAID.load(Ordering::Relaxed) + 30_000 {
+            SAID.store(now, Ordering::Relaxed);
+            let (mut alive, mut alive_bytes, mut held, mut held_bytes) = (0u64, 0u64, 0u64, 0u64);
+            for s in map.values() {
+                alive += 1;
+                alive_bytes += s.len;
+                if Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::references(&s.buffer) > 1
+                {
+                    held += 1;
+                    held_bytes += s.len;
+                }
+            }
+            tracing::info!(
+                "windows of title memory alive: {alive} ({} MB); idle but held by a descriptor slot only: {held} ({} MB)",
+                alive_bytes >> 20,
+                held_bytes >> 20
+            );
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {

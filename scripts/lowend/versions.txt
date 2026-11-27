@@ -1,0 +1,16 @@
+v1  2026-11-25 17:03  baseline as received, first working release build
+v2  2026-11-25 19:45  build of victory-fork switch (a6a1be1)
+v3  2026-11-25 19:54  load D3D12 Agility SDK 1.620.2 so Windows 10 accepts SM 6.6 root signatures
+v4  2026-11-25 20:23  restore rpcrt4 GUID calls the fork dropped (UuidCreate etc.; the title asks for rpcrt4.dll)
+v5  2026-11-25 21:53  bring back the PC FidelityFX upscaler module (fidelityfx_dir) so Series S mode has a picture
+v6  2026-11-25 22:03  bring back VICTORY_WINDOW_MAX (limit the game window's size) the fork dropped
+v7  2026-11-26 05:48  quiet the title hang watchdog (crashed 36 s into the world after a 9.5-minute load)
+v8  2026-11-26 06:34  free texture staging buffers once uploaded while RAM is low; quiet the watchdog heartbeat checks too
+v9  2026-11-26 07:00  let staging buffers go once uploaded even while lists still name the texture (lists keep the buffer they copy from)
+v10  2026-11-26 07:33  log what each present names (planes, resources, source rectangles) to find the Series S black screen
+v11  2026-11-26 07:39  give the texture pass 100 ms on loading frames (after a frame of under 300 draws)
+v12  2026-11-26 07:45  present log reads 72-byte planes; VICTORY_PRESENT_PLANE picks the plane shown
+v13  2026-11-26 08:13  Series S picture: stack the present planes (world 1920x1080 under menus/HUD 3840x2160) instead of showing only the first
+v14  2026-11-26 09:09  DualShock 4 controller support; keep driver-refused compute shaders for the SDK validator
+v15  2026-11-26 17:09  Series S speed and fixes (test6-test14): texture staging from shared upload slabs; fill-ahead waits only on missed ranges (was off for the whole run after one miss); heap slot sweep spread over 16 passes and copies remembered per slot; lock-free look at made descriptor slots; dropped D3D12 objects freed on a reaper thread; buffer census opt-in (VICTORY_MAPPED_CENSUS); dstorage bounce reads finish before textures are told; card meter readable without the frame log; VICTORY_FRESH_ALLOCATOR switch (off)
+v16  2026-11-26 22:25  Faster frames and texture loading (test15-test19): small copies of shader-written data read a frame ahead instead of waiting for flights (VICTORY_COPY_STALE_SMALL; was 250-340 ms a frame); texture residency asked in batches without paging pages back in; buffer copies made with the lookup lock released, one at a time; lock-free made-key lookups; copy-wait log

@@ -461,7 +461,16 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // One a logical processor unless `VICTORY_DSTORAGE_WORKERS` says how
+        // many: on a hard drive fewer reads in flight leave more waiting for
+        // `pick` to order by the head's position (8 in flight: 44 ms a read,
+        // 2026-11-26), and the decoding beside them leaves a 4-core
+        // processor's cores to the title.
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

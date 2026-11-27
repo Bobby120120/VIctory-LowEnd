@@ -1,5 +1,9 @@
 # VIctory fork (work in progress)
 
+> **Low-end PC build.** This copy is tuned for an i7-4770 / RTX 3050 8 GB /
+> 16 GB RAM / HDD PC on Windows 10. What worked, what didn't, and the
+> launcher: [docs/LOWEND.md](docs/LOWEND.md).
+
 A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies. This fork follows upstream

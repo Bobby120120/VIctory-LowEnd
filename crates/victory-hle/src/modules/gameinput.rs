@@ -1190,6 +1190,10 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+            // A DualShock 4 stands in for the first pad (see `pad`).
+            if slot == 0 {
+                crate::modules::dualshock::rumble(low, high);
+            }
         }
     }
 
@@ -1307,6 +1311,7 @@ mod host {
             triggers: [255, 0],
             hat: 1, // up-right
             buttons: CROSS | OPTIONS | TOUCHPAD,
+            battery: 0x08,
         };
         let pad = convert_dualshock(&r);
         assert_eq!(pad.buttons, A | MENU | VIEW | UP | RIGHT);

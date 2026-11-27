@@ -1629,8 +1629,14 @@ impl Dred {
 pub(crate) fn dred_mode() -> Dred {
     static MODE: OnceLock<Dred> = OnceLock::new();
     *MODE.get_or_init(|| {
+        // Plain builds: `faults` alone (the faulting address, nothing added
+        // to the commands; the fork measured nothing up to 4,000 draws a
+        // frame), so that a lost card in play says where it faulted.
         if !cfg!(feature = "diagnostics") {
-            return Dred::Off;
+            return match std::env::var_os("VICTORY_D3D12_DRED") {
+                Some(v) if v == "faults" => Dred::Faults,
+                _ => Dred::Off,
+            };
         }
         match std::env::var_os("VICTORY_D3D12_DRED") {
             None => Dred::Off,
