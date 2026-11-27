@@ -2972,6 +2972,31 @@ const WHY_FENCE: usize = 10;
 /// copy, a fill of upload memory, a texture).
 static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
+/// Buffer copies that made a submission wait for flights, since the start:
+/// writing where their shaders may write, and reading where a fill read
+/// ahead of them missed their writes; then small ones of the latter that
+/// read ahead anyway ([`copy_stale_small`]).
+static COPY_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether a buffer copy of 4 KiB or less that only reads where a fill
+/// missed the flights' writes reads ahead of them anyway, taking bytes a
+/// frame older (`VICTORY_COPY_STALE_SMALL=1`; off by default). test16: the
+/// title copies a 2 KiB block its shaders write (two of them, used in turn,
+/// at 0x98cf7e1f0 and 0x98cf7e9f0) into one of three others every frame,
+/// and the submission waited 250-340 ms a frame for the flight writing it.
+/// On the console the copy runs on the card after that write; here it runs
+/// at preparing, so ahead of the flight it sees the frame before's bytes.
+fn copy_stale_small() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COPY_STALE_SMALL").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("small buffer copies read ahead of flights that may write their source (VICTORY_COPY_STALE_SMALL=1)");
+        }
+        on
+    })
+}
+
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
@@ -3050,8 +3075,31 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             }
                             continue;
                         }
+                        // A small copy that only reads where a fill missed the
+                        // flights' writes reads ahead all the same, a frame
+                        // older (`copy_stale_small`).
+                        if !touches(written, dst, dst + len) && len <= 4096 && copy_stale_small() {
+                            if count {
+                                COPY_WAITS[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                            // Which side made it wait: test15 waited 228-267 ms
+                            // a frame behind one such copy.
+                            let into = touches(written, dst, dst + len);
+                            let n = COPY_WAITS[usize::from(!into)].fetch_add(1, Ordering::Relaxed);
+                            if n < 6 || n.is_power_of_two() {
+                                tracing::info!(
+                                    into,
+                                    dst = format_args!("{dst:#x}"),
+                                    src = format_args!("{src:#x}"),
+                                    len,
+                                    so_far = n + 1,
+                                    "a buffer copy waits for flights: it writes where their shaders may write (into), or reads where a fill missed their writes"
+                                );
+                            }
                             #[cfg(feature = "diagnostics")]
                             fill_check::blocked_copy(written, dst, src, len);
                         }

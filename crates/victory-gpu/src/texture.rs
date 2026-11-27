@@ -1557,6 +1557,80 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+/// [`readable`] of one byte at each of `addresses` (in rising order): up to
+/// 256 of their pages in one question to the kernel; a page it does not show
+/// in the working set is asked about with `VirtualQuery` (committed, and
+/// neither no-access nor a guard page), whose answer covers the rest of its
+/// region too, so later addresses there are not asked again.
+///
+/// Not by a one-byte read, as [`readable`] does: a committed page out of the
+/// working set is then read back from the page file, to answer whether it is
+/// there (test12p: 26.6 ms a frame of the recording threads in such reads,
+/// on a PC with under a gigabyte free).
+fn readable_each(addresses: &[usize]) -> Vec<bool> {
+    use std::collections::BTreeMap;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const KERNEL_PAGE: usize = 4096;
+    // Regions asked about this frame (start -> end, readable), for every
+    // caller: `VirtualQuery` walks to the end of its run of pages, 8.8 ms
+    // in the title's 1.1 GB block, so that block is asked once a frame at
+    // most. Mapping changes within a frame are seen the frame after, which
+    // is all this measure promises (the upload reads through the kernel).
+    static REGIONS: Mutex<(u64, BTreeMap<usize, (usize, bool)>)> = Mutex::new((u64::MAX, BTreeMap::new()));
+    let there = |at: usize| -> bool {
+        let frame = crate::frame::current();
+        {
+            let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if regions.0 != frame {
+                *regions = (frame, BTreeMap::new());
+            }
+            if let Some((_, &(end, ok))) = regions.1.range(..=at).next_back()
+                && at < end
+            {
+                return ok;
+            }
+        }
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+            return false;
+        }
+        let ok = info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.Protect != 0;
+        let start = info.BaseAddress as usize;
+        let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if regions.0 == frame {
+            regions.1.insert(start, (start.saturating_add(info.RegionSize), ok));
+        }
+        ok
+    };
+    let mut out = Vec::with_capacity(addresses.len());
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    for chunk in addresses.chunks(info.len()) {
+        for (entry, &at) in info.iter_mut().zip(chunk) {
+            entry.VirtualAddress = (at & !(KERNEL_PAGE - 1)) as *mut _;
+        }
+        // SAFETY: `chunk.len()` entries of the size given; our own process.
+        let asked = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                info.as_mut_ptr().cast(),
+                (chunk.len() * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+            )
+        } != 0;
+        for (entry, &at) in info.iter().zip(chunk) {
+            // Bit 0 of the answer: the page is in the working set.
+            // SAFETY: plain data the query filled in.
+            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            out.push(valid || there(at & !(KERNEL_PAGE - 1)));
+        }
+    }
+    out
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
@@ -1587,7 +1661,12 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     }
     let start = at as usize;
     let end = start.saturating_add(len);
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
+    let ends_there = if by_query() {
+        vec![committed(at, 1), committed((end - 1) as *const u8, 1)]
+    } else {
+        readable_each(&[start, end - 1])
+    };
+    if !ends_there.iter().any(|&there| there) {
         return 0;
     }
     if !by_query() {
@@ -1606,16 +1685,19 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         // textures "uploaded in part" kept the pass over the heap's views at
         // 90-160 ms a frame (run 81). `VICTORY_MAPPED_BY_PAGE=1`: by page.
         const BLOCK: usize = 64 << 10;
-        let mut there = 0u64;
+        // Every block's first byte asked in one question to the kernel (a
+        // question a block was a kernel call each: test12p, 29 ms a frame
+        // of the recording threads in this function).
+        let mut blocks = Vec::new();
         let mut block = start & !(BLOCK - 1);
         while block < end {
             let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-            if readable(lo, 1, true).0 == 1 {
-                there += (hi - lo) as u64;
-            }
+            blocks.push((lo, (hi - lo) as u64));
             block = block.saturating_add(BLOCK);
         }
-        return there;
+        let firsts: Vec<usize> = blocks.iter().map(|b| b.0).collect();
+        let there_each = readable_each(&firsts);
+        return blocks.iter().zip(there_each).filter(|(_, there)| *there).map(|(b, _)| b.1).sum();
     }
     let (mut p, mut there) = (start, 0u64);
     while p < end {
@@ -1707,6 +1789,30 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod readable_tests {
+    /// Committed blocks count as there, reserved ones not, asked together;
+    /// and `mapped_bytes` adds up the committed blocks.
+    #[test]
+    fn committed_blocks_are_there_and_reserved_ones_not() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: plain allocation calls on memory of our own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // Blocks 0 and 2 committed, 1 and 3 only reserved.
+        for b in [0, 2] {
+            // SAFETY: inside the reservation.
+            assert!(!unsafe { VirtualAlloc((base + b * BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        }
+        let firsts: Vec<usize> = (0..4).map(|b| base + b * BLOCK).collect();
+        assert_eq!(super::readable_each(&firsts), vec![true, false, true, false]);
+        assert_eq!(super::mapped_bytes(base as *const u8, 3 * BLOCK), 2 * BLOCK as u64);
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
 }
 
 #[cfg(test)]

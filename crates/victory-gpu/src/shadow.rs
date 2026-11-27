@@ -4189,8 +4189,37 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return loose(address, end, len <= 1, any);
     };
     let entry = map.get_mut(&key)?;
-    if entry.shadow.is_none() {
-        let len = entry.end - key.0;
+    if let Some(shadow) = &entry.shadow {
+        return Some(shadow.clone());
+    }
+    // The copy is made with the lock let go: making it is the driver
+    // allocating (a millisecond and more), and every thread's lookup waited
+    // behind it (test12p: 12-14 ms a frame of the recording threads in
+    // `buffers`). Another thread may make one meanwhile: the first in the
+    // table is the copy, the other is let go.
+    let blen = entry.end - key.0;
+    drop(map);
+    // One copy made at a time (lookups of made ones go on meanwhile), and
+    // looked for again first: threads that bind the same new buffer at
+    // once each made a copy of it otherwise, the 174 MB one on the card too.
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = buffers().get(&key).and_then(|e| e.shadow.clone()) {
+        return Some(shadow);
+    }
+    let made = make_copy(key, blen)?;
+    let mut map = buffers();
+    match map.get_mut(&key) {
+        Some(entry) => Some(entry.shadow.get_or_insert(made).clone()),
+        // The title let go of the buffer meanwhile: the ask had it.
+        None => Some(made),
+    }
+}
+
+/// The host copy of the title buffer at `key` (`len` bytes), made without
+/// the table's lock ([`lookup`]).
+fn make_copy(key: (u64, usize), len: u64) -> Option<Arc<Shadow>> {
+    {
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
@@ -4200,8 +4229,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // are read too often to stay in the PC's.
         let big = cards() && size >= card_limits().0;
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+            return Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
@@ -4250,9 +4278,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             let _ = card.me.set(Arc::downgrade(&shadow));
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
-        entry.shadow = Some(shadow);
+        Some(shadow)
     }
-    entry.shadow.clone()
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (

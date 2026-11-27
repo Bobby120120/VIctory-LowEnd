@@ -1288,9 +1288,11 @@ impl HostHeap {
     /// it views), so bringing that texture up to date takes no memory of
     /// the card.
     /// What host slot `index` was last made from (the view's generation and
-    /// index, as [`HostHeap::mirror`] keys it); 0: not made.
+    /// index, as [`HostHeap::mirror`] keys it); 0: not made, or being made
+    /// again. Without the lock: the pass over buffer views asks it for every
+    /// slot it looks at (20,000-35,000 a frame).
     pub(crate) fn made_key(&self, index: u32) -> u64 {
-        self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).copied().unwrap_or(0)
+        self.made_fast.get(index as usize).map_or(0, |k| k.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub(crate) fn texture_slot_made_from(&self, index: u32, handle: u64) -> bool {
