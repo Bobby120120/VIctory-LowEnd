@@ -47,41 +47,47 @@ run log's frame lines while in the world.
 | Range of 2-minute stretches | 2.7 to 4.2 fps |
 | Worst frame | 10 s once, while the world loads in; 0.59 s after that |
 
-## What we did to get there
+## What I did to get there
 
-### To make it run at all (Windows 10, old CPU)
+I tested one change at a time (about 20 test builds over three days), played
+each build into the world and measured it, and kept only what helped.
 
-1. **D3D12 Agility SDK beside the exe** (`D3D12\`, SDK 620; exports in
-   `apps/victory/build.rs`). Windows 10's own D3D12 refuses the game's root
-   signatures and it crashes during startup.
+### Made it run at all (Windows 10, old CPU)
+
+1. **Added the D3D12 Agility SDK beside the exe** (`D3D12\`, SDK 620; exports in
+   `apps/victory/build.rs`). Without it, Windows 10's own D3D12 refused the
+   game's root signatures and it crashed during startup.
 2. **Switched off the game's hang watchdog** (`crates/victory-game/src/watchdog.rs`).
-   On a slow PC it thinks the game froze and crashes it on purpose.
-3. **rpcrt4 calls answered** (`crates/victory-hle/src/modules/rpcrt4.rs`).
-4. **Series S picture**: both present planes drawn (world under menus/HUD);
-   only the first was shown, a black screen.
+   On my PC loading is slow enough that the game thought it froze and crashed
+   itself on purpose (36 s and 32 minutes in).
+3. **Answered the game's rpcrt4 calls** (`crates/victory-hle/src/modules/rpcrt4.rs`).
+4. **Fixed the Series S black screen**: both present planes are drawn (world
+   under menus/HUD); only the first was shown before.
 
-### For frame rate
+### Raised the frame rate
 
-5. **Waits that only wait when they must**: a copy that missed once no longer
-   switches off reading ahead for the whole run (was 165-227 ms a frame).
-6. **Small copies of shader results read a frame ahead**
+5. **Stopped needless waits**: a copy that missed once had switched off reading
+   ahead for the whole run (165-227 ms of waiting a frame).
+6. **Read small copies of shader results a frame ahead**
    (`VICTORY_COPY_STALE_SMALL=1`): removed 250-340 ms of waiting a frame.
-7. **Less lock contention**: lock-free descriptor checks, buffer copies made
+7. **Cut lock contention**: lock-free descriptor checks, buffer copies made
    outside the lookup lock, freed GPU objects released on their own thread.
-8. **Textures stream in** with `VICTORY_PAGE_WRITES=1`; 3 DirectStorage workers
-   (`VICTORY_DSTORAGE_WORKERS=3`) and nearest-read-first ordering for the HDD.
+8. **Got textures to stream in** with `VICTORY_PAGE_WRITES=1`, 3 DirectStorage
+   workers (`VICTORY_DSTORAGE_WORKERS=3`) and nearest-read-first ordering for the HDD.
 
-### Windows setup (the biggest fix for freezes)
+### Set up Windows (the biggest fix for freezes)
 
-9. **Page file on the SSD first**: C: 18 GB fixed, E: 1 GB growing to 46 GB
-   (registry `PagingFiles` = `c:\pagefile.sys 18432 18432`, `e:\pagefile.sys 1024 47104`,
-   then restart). Windows had been paging to the busy HDD. The game's commit
-   peaks near 39 GB, so keep the total above that.
-10. **Keep the game's drive for reading**: log, shader cache and page file on
-    other drives; game folder excluded from Windows Search and Defender.
-11. **Free C: space and RAM**: close browsers and other GPU apps while playing.
+9. **Freed space on my SSD** (about 12 GB: old app versions, caches, unused
+   programs) so it could hold a page file.
+10. **Put the page file on the SSD first**: C: 18 GB fixed, E: 1 GB growing to
+    46 GB (registry `PagingFiles` = `c:\pagefile.sys 18432 18432`,
+    `e:\pagefile.sys 1024 47104`, then restart). Windows had been paging to
+    the busy HDD. The game's commit peaks near 39 GB, so keep the total above that.
+11. **Kept the game's drive for reading only**: log, shader cache and page file
+    on other drives; game folder excluded from Windows Search and Defender.
+12. **Close browsers and other GPU apps** before playing: free RAM is the wall.
 
-## What made it worse (don't repeat)
+## What made it worse (I undid these)
 
 | Tried | Result |
 |---|---|
