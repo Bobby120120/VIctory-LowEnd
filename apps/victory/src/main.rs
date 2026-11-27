@@ -125,6 +125,9 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Turn a connected DualShock 4's light bar off (run by the launcher when
+    /// the game has ended).
+    Ds4Off,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -194,6 +197,18 @@ fn main() -> Result<()> {
             title_args: _,
         } => run::run(&exe, unimplemented, strict, execute, console),
         Command::Config => show_config(),
+        Command::Ds4Off => {
+            #[cfg(windows)]
+            println!(
+                "{}",
+                if victory_hle::modules::dualshock::light_off() {
+                    "DualShock 4 light bar off"
+                } else {
+                    "no DualShock 4 to turn off"
+                }
+            );
+            Ok(())
+        }
     }
 }
 

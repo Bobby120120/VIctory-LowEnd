@@ -4,7 +4,8 @@
 //! keeps its latest report, and `gameinput` shows it as the first gamepad
 //! while no XInput pad is there. A second thread writes its output report:
 //! the title's rumble and the light bar's colour (`VICTORY_DS4_LIGHT`:
-//! `RRGGBB`, or `off`; red while the battery is nearly empty).
+//! `RRGGBB`, or `off`; red while the battery is nearly empty). The PS button,
+//! which the title is not given, turns red-and-blue police lights on and off.
 //! shortcut: one controller.
 
 use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
@@ -130,13 +131,13 @@ fn crc32(parts: &[&[u8]]) -> u32 {
     !crc
 }
 
-/// The light bar's colour: `VICTORY_DS4_LIGHT` (`RRGGBB`, `off`), a pink
+/// The light bar's colour: `VICTORY_DS4_LIGHT` (`RRGGBB`, `off`), green
 /// by default.
 fn light_bar() -> [u8; 3] {
     static COLOUR: OnceLock<[u8; 3]> = OnceLock::new();
     *COLOUR.get_or_init(|| {
         let wanted = std::env::var("VICTORY_DS4_LIGHT").unwrap_or_default();
-        parse_colour(&wanted).unwrap_or([255, 40, 140])
+        parse_colour(&wanted).unwrap_or([0, 255, 40])
     })
 }
 
@@ -164,6 +165,22 @@ struct Link {
 }
 
 static LINK: Mutex<Link> = Mutex::new(Link { motors: [0, 0], low_battery: false, device: None, connection: 0 });
+
+/// Police lights on the light bar: red and blue in turn. The PS button
+/// (which the title is not given) turns them on and off.
+static POLICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long each colour of the police lights shows.
+const POLICE_STEP: Duration = Duration::from_millis(180);
+
+/// The light bar's colour now: police lights by the clock, else red when the
+/// battery is low, else the chosen colour.
+fn light_now(low_battery: bool, police: bool, since: std::time::Instant) -> [u8; 3] {
+    if police {
+        let step = (since.elapsed().as_millis() / POLICE_STEP.as_millis()) % 2;
+        return if step == 0 { [255, 0, 0] } else { [0, 40, 255] };
+    }
+    if low_battery { [255, 0, 0] } else { light_bar() }
+}
 static CHANGED: Condvar = Condvar::new();
 
 fn link() -> MutexGuard<'static, Link> {
@@ -226,6 +243,7 @@ fn read_forever() {
         }
         let mut buf = [0u8; 1024];
         let mut battery = BATTERY_UNKNOWN;
+        let mut ps_down = false;
         loop {
             let mut read = 0;
             // SAFETY: our handle and buffer; a blocking read of one report.
@@ -235,6 +253,14 @@ fn read_forever() {
             }
             if let Some(report) = parse(&buf[..read as usize]) {
                 *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+                let ps = report.buttons & PS != 0;
+                if ps && !ps_down {
+                    let on = !POLICE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                    tracing::info!(on, "DualShock 4 police lights (PS button)");
+                    let _link = link();
+                    CHANGED.notify_all();
+                }
+                ps_down = ps;
                 if report.battery != battery && report.battery != BATTERY_UNKNOWN {
                     if battery == BATTERY_UNKNOWN || low_battery(report.battery) != low_battery(battery) {
                         tracing::info!(
@@ -277,15 +303,58 @@ impl Drop for Port {
     }
 }
 
+/// A writing handle of the controller at `path` (NUL-terminated).
+fn open_for_writing(path: &[u16]) -> Option<Port> {
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    // SAFETY: a NUL-terminated device path of SetupAPI's.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    (handle != INVALID_HANDLE_VALUE).then_some(Port(handle))
+}
+
+/// Turns the light bar off and stops the motors of a connected DualShock 4
+/// (`victory ds4-off`, which the launcher runs when the game has ended, by
+/// any way: the controller keeps its last colour otherwise). Whether one was
+/// told.
+pub fn light_off() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    let Some((read, path, len)) = open() else {
+        return false;
+    };
+    // SAFETY: the handle `open` gave us.
+    unsafe { CloseHandle(read) };
+    if len < USB_OUTPUT {
+        return false;
+    }
+    let Some(port) = open_for_writing(&path) else {
+        return false;
+    };
+    let report = output_report(Output { heavy: 0, light: 0, rgb: [0, 0, 0] }, len);
+    let mut written = 0;
+    // SAFETY: our handle and a buffer of the report's length.
+    unsafe { WriteFile(port.0, report.as_ptr(), report.len() as u32, &mut written, std::ptr::null_mut()) != 0 }
+}
+
 /// Sends the controller its output report whenever the motors, the battery
 /// state or the controller change.
 fn write_forever() {
-    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WriteFile};
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
     // The port, its report length and connection, and what was sent on it.
     let mut port: Option<(Port, usize, u64)> = None;
     let mut sent: Option<Output> = None;
     let mut seen_connection = 0;
+    let started = std::time::Instant::now();
     let mut link = link();
     loop {
         if seen_connection != link.connection {
@@ -293,29 +362,17 @@ fn write_forever() {
             port = None;
             sent = None;
             if let Some((path, len)) = link.device.as_ref().filter(|(_, len)| *len >= USB_OUTPUT) {
-                // SAFETY: a NUL-terminated device path of SetupAPI's.
-                let handle = unsafe {
-                    CreateFileW(
-                        path.as_ptr(),
-                        GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        std::ptr::null(),
-                        OPEN_EXISTING,
-                        0,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if handle == INVALID_HANDLE_VALUE {
-                    tracing::warn!("the DualShock 4 controller could not be opened for its rumble and light bar");
-                } else {
-                    port = Some((Port(handle), *len, seen_connection));
+                match open_for_writing(path) {
+                    Some(p) => port = Some((p, *len, seen_connection)),
+                    None => tracing::warn!("the DualShock 4 controller could not be opened for its rumble and light bar"),
                 }
             }
         }
+        let police = POLICE.load(std::sync::atomic::Ordering::Relaxed);
         let out = Output {
             heavy: link.motors[0],
             light: link.motors[1],
-            rgb: if link.low_battery { [255, 0, 0] } else { light_bar() },
+            rgb: light_now(link.low_battery, police, started),
         };
         if let Some((handle, len, _)) = port.as_ref().map(|(p, len, c)| (p.0, *len, *c)).filter(|_| sent != Some(out)) {
             drop(link);
@@ -332,7 +389,12 @@ fn write_forever() {
             link = self::link();
             continue;
         }
-        link = CHANGED.wait(link).unwrap_or_else(|e| e.into_inner());
+        // The police lights change colour by the clock: wake for the next one.
+        link = if police {
+            CHANGED.wait_timeout(link, POLICE_STEP / 2).unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            CHANGED.wait(link).unwrap_or_else(|e| e.into_inner())
+        };
     }
 }
 
@@ -491,6 +553,15 @@ mod tests {
         let crc = crc32(&[&[0xa2], &bt[..74]]);
         assert_eq!(bt[74..78], crc.to_le_bytes());
         assert!(bt[78..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn police_lights_take_turns_and_win_over_the_rest() {
+        let now = std::time::Instant::now();
+        assert_eq!(light_now(false, true, now), [255, 0, 0]);
+        let later = now - POLICE_STEP;
+        assert_eq!(light_now(true, true, later), [0, 40, 255], "blue after one step, even on a low battery");
+        assert_eq!(light_now(true, false, now), [255, 0, 0], "low battery: red");
     }
 
     #[test]

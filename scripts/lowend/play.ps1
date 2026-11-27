@@ -59,6 +59,14 @@ $switches = @{
     # three others each frame; the submission waited 250-340 ms a frame for the
     # flight writing it. Read ahead instead: the bytes are a frame older.
     VICTORY_COPY_STALE_SMALL = 1
+    # test23: log every 5 s how much copy-back goes into memory the title asked
+    # for as write-combined (its CPU never reads it; RAZDA4A-XEN skips those).
+    # Counting only; older builds ignore it.
+    VICTORY_WC_STATS = 1
+    # test25: shaders' writes into write-combined memory (94% of copy-back in
+    # test23/24) stay on our side: no snapshot, compare or copy-back. Turn off
+    # (0) if pictures glitch. Older builds ignore it.
+    VICTORY_WC_NO_BACK = 1
     # test20: DirectStorage reads 3 at a time instead of 8 (one a logical CPU).
     # The game streams from a hard drive (D:): fewer reads in flight leave more
     # waiting for the elevator to order by head position, and the decoding
@@ -180,3 +188,6 @@ $log = "E:\victory-data\logs\run-$Version-$console.log"  # E: (not the game's HD
 # spin-waits may have crowded out Windows. Left at Normal.
 & $exe run 'D:\victory-data\game\GTA6.Xbox.v1.0.2.1\game_scarlett_master.exe' --execute --console $console *> $log
 "exit: $LASTEXITCODE"
+# The game has ended (closed, crashed or killed): a DualShock 4 keeps its last
+# light-bar colour otherwise. Builds before test25 have no ds4-off.
+& $exe ds4-off 2>$null

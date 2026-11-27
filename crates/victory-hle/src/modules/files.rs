@@ -253,6 +253,48 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+/// `FILE_FLAG_NO_BUFFERING`.
+const NO_BUFFERING: u32 = 0x2000_0000;
+/// `GENERIC_WRITE`, `FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `GENERIC_ALL`.
+const WRITES: u32 = 0x4000_0000 | 0x2 | 0x4 | 0x1000_0000;
+
+/// The flags a file is opened with on the host: a file the title opens to
+/// read without the host's file cache (`FILE_FLAG_NO_BUFFERING`, which the
+/// console's storage wants) is opened with it here. Read-ahead and the
+/// cache then turn its many small reads into few long ones, which a hard
+/// drive needs (a load did 600-2,200 reads of 4 KiB a second). A buffered
+/// read takes anything an unbuffered one does. `VICTORY_FILE_CACHE=0`:
+/// the title's flags as they are.
+fn host_flags(access: u32, flags: u32, path: impl FnOnce() -> String) -> u32 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CACHED: AtomicU64 = AtomicU64::new(0);
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILE_CACHE").is_none_or(|v| v != "0"));
+    if !on || flags & NO_BUFFERING == 0 || access & WRITES != 0 {
+        return flags;
+    }
+    let n = CACHED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            files = n,
+            last = path(),
+            "files the title opens without the host's cache are opened with it (VICTORY_FILE_CACHE=0: as asked)"
+        );
+    }
+    flags & !NO_BUFFERING
+}
+
+fn wide_to_string(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: a NUL-terminated path of the title's.
+    unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -263,6 +305,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = host_flags(access, flags, || wide_to_string(path));
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -283,6 +326,10 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let flags = host_flags(access, flags, || {
+        // SAFETY: a NUL-terminated path of the title's.
+        unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy().into_owned()
+    });
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -318,6 +365,30 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    // CREATEFILE2_EXTENDED_PARAMETERS: size, attributes, flags, ...: a copy
+    // with the host's flags ([`host_flags`]).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Params {
+        size: u32,
+        attributes: u32,
+        flags: u32,
+        qos: u32,
+        security: *const c_void,
+        template: Handle,
+    }
+    let mut copy = None;
+    if !params.is_null() {
+        // SAFETY: the title's parameters, whose first word is their size.
+        let size = unsafe { params.cast::<u32>().read_unaligned() } as usize;
+        if size >= size_of::<Params>() {
+            // SAFETY: as above, at least this long.
+            let mut ours = unsafe { params.cast::<Params>().read_unaligned() };
+            ours.flags = host_flags(access, ours.flags, || wide_to_string(path));
+            copy = Some(ours);
+        }
+    }
+    let params = copy.as_ref().map_or(params, |c| std::ptr::from_ref(c).cast());
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -756,6 +827,21 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn reads_get_the_cache_and_writes_keep_their_flags() {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const OVERLAPPED: u32 = 0x4000_0000;
+        assert_eq!(host_flags(GENERIC_READ, NO_BUFFERING | OVERLAPPED, String::new), OVERLAPPED);
+        assert_eq!(host_flags(GENERIC_READ, OVERLAPPED, String::new), OVERLAPPED);
+        // Written files keep what they asked for.
+        assert_eq!(host_flags(GENERIC_READ | 0x4000_0000, NO_BUFFERING, String::new), NO_BUFFERING);
     }
 }
 

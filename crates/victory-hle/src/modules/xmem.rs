@@ -91,14 +91,20 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
-    virtual_alloc(
+    let at = virtual_alloc(
         base,
         size,
         kind,
         flags,
         protect,
         victory_gpu::title_memory_committed,
-    )
+    );
+    // What the title asked the memory to be (0x400 write-combined, 0x200
+    // uncached: memory its CPU does not read back; `VICTORY_WC_STATS`).
+    if !at.is_null() {
+        victory_gpu::title_memory_protection(at as usize, size, protect);
+    }
+    at
 }
 
 fn virtual_alloc(

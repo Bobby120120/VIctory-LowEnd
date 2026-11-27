@@ -2894,6 +2894,12 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        // Into write-combined title memory, whose CPU does not read it back:
+        // our copy keeps it, nothing is declared (`VICTORY_WC_NO_BACK`).
+        let watched = self.watched.load(Ordering::Relaxed) == 1;
+        if crate::wc::skip_back(address as usize, len as usize, watched) {
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 

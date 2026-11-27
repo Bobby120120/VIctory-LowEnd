@@ -19,7 +19,8 @@ pub mod dstorage;
 #[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
-pub(crate) mod dualshock;
+#[cfg(windows)]
+pub mod dualshock;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;

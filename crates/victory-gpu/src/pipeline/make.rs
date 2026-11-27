@@ -33,6 +33,9 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// How long draws have waited for it so far, in microseconds
+    /// ([`wait_once`]).
+    waited_us: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -56,6 +59,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
         }
     }
 
@@ -159,12 +163,35 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Whether a pipeline is waited for at most one frame's budget in all (from
+/// rorodev6/victory-nvidia-megafork): one the driver takes longer to make
+/// cost the budget again in every frame its draws were in view. After its
+/// budget its draws are dropped until it is made, as with any pipeline past
+/// the frame's budget. On by default; `VICTORY_PIPELINE_WAIT_ONCE=0` waits
+/// as before.
+fn wait_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
+}
+
+/// What is left of `p`'s own budget ([`wait_once`]): `None` when it is spent.
+fn own_budget(p: &Pending, budget: Duration) -> Option<Duration> {
+    if !wait_once() {
+        return Some(Duration::MAX);
+    }
+    let own = budget.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
+    (!own.is_zero()).then_some(own)
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let budget = wait_budget();
     if budget.is_zero() {
         return;
     }
+    let Some(own) = own_budget(p, budget) else {
+        return;
+    };
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -174,7 +201,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(own);
         if shared {
             spent.1 += left;
         }
@@ -195,6 +222,9 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if wait_once() && p.made.get().is_none() {
+        p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    }
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -362,6 +392,22 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A pipeline still being made is waited for one budget in all, not one
+    /// a frame.
+    #[test]
+    fn a_pipeline_is_waited_for_one_budget_in_all() {
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let budget = Duration::from_millis(5);
+        assert_eq!(own_budget(&p, budget), Some(budget));
+        wait(&p, 1);
+        // Frame 2 has a budget of its own, the pipeline none left.
+        assert_eq!(own_budget(&p, budget), None);
+        let started = Instant::now();
+        wait(&p, 2);
+        assert!(started.elapsed() < Duration::from_millis(3), "waited again");
     }
 
     #[test]

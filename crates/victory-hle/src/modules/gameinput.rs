@@ -115,6 +115,21 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// A pad with the keyboard's stand-in pad on top: buttons held on either,
+/// the further pressed trigger, and the keyboard's stick where a key moves it.
+fn merged(pad: PadState, keys: PadState) -> PadState {
+    let axis = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
+    PadState {
+        buttons: pad.buttons | keys.buttons,
+        left_trigger: pad.left_trigger.max(keys.left_trigger),
+        right_trigger: pad.right_trigger.max(keys.right_trigger),
+        left_x: axis(pad.left_x, keys.left_x),
+        left_y: axis(pad.left_y, keys.left_y),
+        right_x: axis(pad.right_x, keys.right_x),
+        right_y: axis(pad.right_y, keys.right_y),
+    }
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -455,6 +470,13 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
+        // With a pad connected the keyboard's stand-in pad goes away, so its
+        // keys go into the first pad instead: keyboard and controller both
+        // work at once.
+        let mut pads = pads;
+        if let Some(first) = pads.iter_mut().flatten().next() {
+            *first = merged(*first, fallback(&keys));
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -1597,6 +1619,20 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    /// With a controller connected the keys still work: they go into its pad.
+    #[test]
+    fn keys_go_into_a_connected_pad() {
+        let pad = PadState { buttons: B, left_x: -0.5, left_trigger: 0.3, ..Default::default() };
+        let keys = fallback(&[key(0x0D), key(b'W'), key(b'C')]);
+        let both = merged(pad, keys);
+        assert_eq!(both.buttons, A | B);
+        // The pad's stick where no key moves it, the key's where one does.
+        assert_eq!((both.left_x, both.left_y), (-0.5, 1.0));
+        assert_eq!((both.left_trigger, both.right_trigger), (0.3, 1.0));
+        // No keys: the pad as it was.
+        assert_eq!(merged(pad, fallback(&[])), pad);
     }
 
     #[test]
