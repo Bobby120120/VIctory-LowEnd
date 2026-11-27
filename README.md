@@ -28,6 +28,16 @@ run log's frame lines while in the world.
 | test20 + page file on the SSD | 5 min, ~4,000 draws | 337 ms (3.0 fps) | worst 0.59 s after load-in, no multi-second freezes |
 | test20 | ~1,000 draws | 238 ms (4.2 fps) | |
 
+**By part of the game (latest build):**
+
+| Part | fps |
+|---|---|
+| Menus and loading screens | 30 fps (the game's own cap) |
+| Launch to the world | about 10 minutes (game on the HDD) |
+| In the world, light areas (~1,000 draws) | 4.2 fps |
+| In the world, busy areas (~4,000 draws) | 2.9 fps |
+| Cutscenes | about 3.5 fps |
+
 **Overall (latest build, 5 minutes in the world):**
 
 | | |
