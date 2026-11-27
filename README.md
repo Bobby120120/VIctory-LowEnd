@@ -9,10 +9,10 @@ bring your own dump.
 
 | Part | What it is |
 |---|---|
-| CPU | Intel i7-4770, 4 cores / 8 threads (2013) |
-| GPU | RTX 3050 8 GB, in a PCIe 2.0 x4 slot |
-| RAM | 16 GB DDR3, single channel |
-| Disks | 120 GB SATA SSD (C:); the game on a 7,200 rpm HDD (D:); a second HDD (E:) |
+| CPU | Intel i7-4770 |
+| GPU | RTX 3050 8 GB |
+| RAM | 16 GB DDR3 |
+| Disk | HDD |
 | OS | Windows 10 22H2 |
 
 ## Results
@@ -27,6 +27,15 @@ run log's frame lines while in the world.
 | v15 | light scene, ~630 draws | 153 ms (6.5 fps) | best light scene |
 | test20 + page file on the SSD | 5 min, ~4,000 draws | 337 ms (3.0 fps) | worst 0.59 s after load-in, no multi-second freezes |
 | test20 | ~1,000 draws | 238 ms (4.2 fps) | |
+
+**Overall (latest build, 5 minutes in the world):**
+
+| | |
+|---|---|
+| Median | 3.0 fps (337 ms a frame) |
+| Average | 1.9 fps (529 ms a frame) |
+| Range of 2-minute stretches | 2.7 to 4.2 fps |
+| Worst frame | 10 s once, while the world loads in; 0.59 s after that |
 
 ## What we did to get there
 
