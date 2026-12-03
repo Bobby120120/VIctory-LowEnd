@@ -1,46 +1,71 @@
+<div align="center">
+
 # VIctory Low-End
 
-Getting the Xbox Series build of GTA VI to run on an old, low-end PC with
-[VIctory](https://github.com/Marvisak/VIctory), and what it took. Every number
-below was measured on the PC listed here. No game files are in this repository:
-bring your own dump.
+**The Xbox Series build of GTA VI, running on an old, low-end PC.**<br>
+What I changed to get there, and every number measured on this one PC.
 
-## The PC
+[![Release](https://img.shields.io/github/v/release/Bobby120120/VIctory-LowEnd?label=release&color=2ea44f)](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4)](#run-it)
 
-| Part | What it is |
-|---|---|
-| CPU | Intel i7-4770 |
-| GPU | RTX 3050 8 GB |
-| RAM | 16 GB DDR3 |
+Based on [VIctory](https://github.com/Marvisak/VIctory). No game files here: bring your own dump.
+
+</div>
+
+---
+
+## At a glance
+
+| CPU | GPU | RAM |
+|:---:|:---:|:---:|
+| Intel i7-4770 | RTX 3050 8 GB | 16 GB DDR3 |
+
+| Where | fps |
+|---|:---:|
+| Menus and loading screens | **30** (the game's own cap) |
+| In the world, light areas | **3.9 - 5.6** |
+| In the world, busy areas | **3.1 - 3.8** |
+| Cutscenes | **~3.5** |
+| Launch to the world | **~7 min** (game on an HDD) |
+
+**Busy areas, by build** (median fps, 4,000+ draws a frame):
+
+```mermaid
+xychart-beta
+    x-axis ["test9", "test20", "test22", "v17", "test27", "test28p"]
+    y-axis "fps" 0 --> 5
+    bar [1.9, 3.0, 3.1, 3.5, 3.6, 3.8]
+```
+
+## Contents
+
+- [Results](#results)
+- [What I did to get there](#what-i-did-to-get-there)
+- [What made it worse](#what-made-it-worse)
+- [Run it](#run-it)
+- [Still open](#still-open)
 
 ## Results
 
 Series S profile, PC FidelityFX upscaler (1280x720 to 1920x1080). Medians of the
-run log's frame lines while in the world.
+run log's frame lines while in the world; each build played into the world and
+measured for 5 minutes, then 10 more.
 
-| Build | Scene | Median frame | |
+| Build | Scene | Median frame | Notes |
 |---|---|---|---|
 | First working build | cutscene | 273-290 ms (3.5 fps) | 1-3.7 s freezes from paging |
 | test9 | busy, ~4,500 draws | 536 ms (1.9 fps) | |
-| v15 | light scene, ~630 draws | 153 ms (6.5 fps) | best light scene |
-| test20 + page file on the SSD | 5 min, ~4,000 draws | 337 ms (3.0 fps) | worst 0.59 s after load-in, no multi-second freezes |
-| test20 | ~1,000 draws | 238 ms (4.2 fps) | |
-| test22 (optimized build) | 15 min: ~1,000 then ~4,700 draws | 178 ms (5.6 fps), then 323 ms (3.1 fps) | |
-| v17 (test25) | 5 min, ~1,800 draws | 257 ms (3.9 fps) | copy-back 62 to 10 ms a frame, loads 1 min 39 s faster |
-| test27 (open world, read-ahead off) | 10 min, ~4,000 draws | 280 ms (3.6 fps) | worst 0.68 s, no freezes over 2 s |
-| test28p (profiling build, texture budget 3.8 GB) | 10 min, ~6,300 draws | 266 ms (3.8 fps) | heaviest scene yet; paging down to 305/s, worst 0.38 s |
+| v15 | light, ~630 draws | 153 ms (6.5 fps) | best light scene |
+| test20 + page file on the SSD | ~4,000 draws | 337 ms (3.0 fps) | no multi-second freezes |
+| test22 (optimized build) | ~1,000 then ~4,700 draws | 178 ms (5.6 fps), then 323 ms (3.1 fps) | |
+| **v17** (test25) | ~1,800 draws | 257 ms (3.9 fps) | copy-back 62 to 10 ms a frame, loads 1 min 39 s faster |
+| test27 (open world) | ~4,000 draws | 280 ms (3.6 fps) | worst frame 0.68 s |
+| test28p (profiling build) | ~6,300 draws | 266 ms (3.8 fps) | heaviest scene yet; paging down to 305/s, worst frame 0.38 s |
 
-**By part of the game (latest build):**
-
-| Part | fps |
-|---|---|
-| Menus and loading screens | 30 fps (the game's own cap) |
-| Launch to the world | about 7 minutes (game on the HDD) |
-| In the world, light areas (~1,000-1,800 draws) | 3.9-5.6 fps |
-| In the world, busy areas (~4,700 draws) | 3.1 fps |
-| Cutscenes | about 3.5 fps |
-
-**Overall (15 minutes in the world, test22):**
+<details>
+<summary><b>Overall, 15 minutes in the world (test22)</b></summary>
 
 | | |
 |---|---|
@@ -49,24 +74,26 @@ run log's frame lines while in the world.
 | Range of 5-minute stretches | 3.1 to 5.6 fps |
 | Worst frame | 6.9 s once in the first minutes; 3.4 s after that |
 
+</details>
+
 ## What I did to get there
 
-I tested one change at a time (about 20 test builds over three days), played
-each build into the world and measured it, and kept only what helped.
+I tested one change at a time (about 30 test builds), played each into the
+world, measured it, and kept only what helped.
 
-### Made it run at all (Windows 10, old CPU)
+### 1. Made it run at all
 
 1. **Added the D3D12 Agility SDK beside the exe** (`D3D12\`, SDK 620; exports in
    `apps/victory/build.rs`). Without it, Windows 10's own D3D12 refused the
    game's root signatures and it crashed during startup.
 2. **Switched off the game's hang watchdog** (`crates/victory-game/src/watchdog.rs`).
-   On my PC loading is slow enough that the game thought it froze and crashed
-   itself on purpose (36 s and 32 minutes in).
+   Loading is slow enough here that the game thought it froze and crashed
+   itself on purpose.
 3. **Answered the game's rpcrt4 calls** (`crates/victory-hle/src/modules/rpcrt4.rs`).
 4. **Fixed the Series S black screen**: both present planes are drawn (world
    under menus/HUD); only the first was shown before.
 
-### Raised the frame rate
+### 2. Raised the frame rate
 
 5. **Stopped needless waits**: a copy that missed once had switched off reading
    ahead for the whole run (165-227 ms of waiting a frame).
@@ -81,7 +108,7 @@ each build into the world and measured it, and kept only what helped.
 10. **Waited for each new shader once, not every frame** (`VICTORY_PIPELINE_WAIT_ONCE`, on).
 11. **Stopped copying back what the game never reads** (`VICTORY_WC_NO_BACK=1`):
     94% of what shaders wrote went into memory the game marks write-combined,
-    which its CPU does not read back. Copying back went from 62 to 10 ms a frame.
+    which its CPU does not read back. Copy-back went from 62 to 10 ms a frame.
 12. **Let Windows cache the game's files**: the game opened them without the
     file cache, so loading made thousands of tiny HDD reads a second.
     Launch to world went from 8 min 44 s to 7 min 5 s.
@@ -95,19 +122,21 @@ each build into the world and measured it, and kept only what helped.
     instead of up to three, and less waiting on a shared lock (test29, not
     measured yet).
 
-### Set up Windows (the biggest fix for freezes)
+### 3. Set up Windows (the biggest fix for freezes)
 
 15. **Freed space on my SSD** (about 12 GB: old app versions, caches, unused
-   programs) so it could hold a page file.
+    programs) so it could hold a page file.
 16. **Put the page file on the SSD first**: C: 18 GB fixed, E: 1 GB growing to
     46 GB (registry `PagingFiles` = `c:\pagefile.sys 18432 18432`,
     `e:\pagefile.sys 1024 47104`, then restart). Windows had been paging to
     the busy HDD. The game's commit peaks near 39 GB, so keep the total above that.
 17. **Kept the game's drive for reading only**: log, shader cache and page file
     on other drives; game folder excluded from Windows Search and Defender.
-18. **Close browsers and other GPU apps** before playing: free RAM is the wall.
+18. **Closed browsers and other GPU apps** before playing: free RAM is the wall.
 
-## What made it worse (I undid these)
+## What made it worse
+
+I undid all of these.
 
 | Tried | Result |
 |---|---|
@@ -115,28 +144,38 @@ each build into the world and measured it, and kept only what helped.
 | `VICTORY_INPLACE=1` | stretched triangles when new areas stream in |
 | `VICTORY_CARD_METER=1` | saves would not load |
 | `VICTORY_CARD_HASH_WIDE=1`, `VICTORY_WINDOW_KB=1024` | GPU hangs |
-| Other forks (Neptune, ScarlettPort family) on this PC | under 1 fps, or crashed at startup on Windows 10 |
-| Reading ahead in the game's files (`VICTORY_DSTORAGE_READ_AHEAD_KB` 1024 or 128) | 18-64 GB extra read for 20-28% hits; more paging and freezes. Off (`0`) |
-| VIctory-LITE's list of skipped GPU passes (`VICTORY_SKIP_PIPELINES`) | textures black or missing (the list skips the effects-heap defrag), no clear fps gain |
+| Reading ahead in the game's files (`VICTORY_DSTORAGE_READ_AHEAD_KB` 1024 or 128) | 18-64 GB extra read for 20-28% hits; more paging and freezes |
+| VIctory-LITE's list of skipped GPU passes (`VICTORY_SKIP_PIPELINES`) | textures black or missing, no clear fps gain |
+| Other forks (Neptune, ScarlettPort family) on this PC | under 1 fps, or crashed at startup |
 
 ## Run it
 
-1. Build: `cargo build --release -p victory`, copy `target\release\victory.exe`
-   into a folder with the Agility SDK's `D3D12\` folder.
-2. Edit the paths at the top of `scripts/lowend/play.ps1` (builds folder, game
-   folder, data and cache folders), then:
+1. **Build** (Rust stable):
 
-```powershell
-.\play.ps1 test20     # a build folder name; Series S by default
-```
+   ```powershell
+   $env:RUSTFLAGS = '-Ctarget-cpu=native'
+   cargo build --profile fast -p victory
+   ```
 
-`scripts/lowend/versions.txt` lists what each build changed.
+2. **Put** `target\fast\victory.exe` in a folder with the Agility SDK's `D3D12\` folder.
+3. **Edit the paths** at the top of [`scripts/lowend/play.ps1`](scripts/lowend/play.ps1)
+   (builds folder, game folder, data and cache folders), then run a build by its folder name:
+
+   ```powershell
+   .\play.ps1 v17     # Series S by default
+   ```
+
+Every setting the launcher uses has a comment saying why.
+[`scripts/lowend/versions.txt`](scripts/lowend/versions.txt) lists what each version changed.
 
 ## Still open
 
-- RAM is the wall: 0.3-1.5 GB free in the world, thousands of page-ins a second.
-- The game's own reads keep the HDD busy; an SSD for the 208 GB game would help most.
-- An old save sometimes won't load after a cold restart; a new game works.
+- **RAM is the wall**: 0.3-1.9 GB free in the world, and the busiest areas page.
+- **The HDD**: the game's own reads keep it busy; an SSD for the 208 GB game would help most.
+- **Card memory**: in the busiest open-world areas some textures still wait. Smaller
+  textures for 8 GB cards are next.
 
-Based on [VIctory](https://github.com/Marvisak/VIctory) and its forks (see
-`docs/UPSTREAM-README.md`); GPL-3.0, see `LICENSE`.
+---
+
+<sub>Based on [VIctory](https://github.com/Marvisak/VIctory) and its forks (upstream notes in
+[`docs/UPSTREAM-README.md`](docs/UPSTREAM-README.md)). GPL-3.0, see [`LICENSE`](LICENSE).</sub>
