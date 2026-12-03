@@ -50,8 +50,7 @@ xychart-beta
 ## Results
 
 Series S profile, PC FidelityFX upscaler (1280x720 to 1920x1080). Medians of the
-run log's frame lines while in the world; each build played into the world and
-measured for 5 minutes, then 10 more.
+run log's frame lines while in the world.
 
 | Build | Scene | Median frame | Notes |
 |---|---|---|---|
