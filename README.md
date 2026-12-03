@@ -107,13 +107,6 @@ each build into the world and measured it, and kept only what helped.
     on other drives; game folder excluded from Windows Search and Defender.
 18. **Close browsers and other GPU apps** before playing: free RAM is the wall.
 
-### Controller (DualShock 4)
-
-- Works over USB or Bluetooth as the first gamepad; keyboard keys work at the same time.
-- The game's rumble, a green light bar (`VICTORY_DS4_LIGHT=RRGGBB` or `off`), red when
-  the battery is low, PS button for red-and-blue police lights; the launcher turns the
-  light bar off when the game ends (`victory ds4-off`).
-
 ## What made it worse (I undid these)
 
 | Tried | Result |
