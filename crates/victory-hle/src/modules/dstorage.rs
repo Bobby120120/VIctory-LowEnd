@@ -23,7 +23,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
 
@@ -145,7 +145,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, ahead: Mutex::new(None) });
     WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
@@ -260,6 +260,73 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// The last block read ahead ([`READ_AHEAD`]): where it starts, and its
+    /// bytes (shorter at the file's end).
+    ahead: Mutex<Option<(u64, Arc<Vec<u8>>)>>,
+}
+
+/// A read of a file smaller than this is served from a block of this size
+/// read once (`VICTORY_DSTORAGE_READ_AHEAD_KB`, 1024; 0 off): the title's
+/// requests come in pieces of tens of KiB, and on a hard drive each was a
+/// seek of its own (~170 reads a second in the world, 2026-11-27) while a
+/// whole MiB reads in about the time of one seek. The disk-head order
+/// ([`pick`]) sends the next requests into the same block.
+fn read_ahead() -> u64 {
+    static KB: OnceLock<u64> = OnceLock::new();
+    *KB.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_READ_AHEAD_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)
+    }) << 10
+}
+
+/// Requests served from a block read ahead, and blocks read, since the start.
+static READ_AHEAD_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl File {
+    /// Fills `out` from `offset` through the block read ahead, or `None` if
+    /// the read is not one for it (too big, or read-ahead off).
+    fn read_through_block(&self, out: &mut [u8], offset: u64) -> Option<std::io::Result<()>> {
+        let block = read_ahead();
+        let len = out.len() as u64;
+        if block == 0 || len == 0 || len > block / 2 {
+            return None;
+        }
+        let inside = |at: u64, bytes: &[u8]| offset >= at && offset + len <= at + bytes.len() as u64;
+        let held = self.ahead.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((at, bytes)) = held.as_ref().filter(|(at, bytes)| inside(*at, bytes)) {
+            let from = (offset - at) as usize;
+            out.copy_from_slice(&bytes[from..from + out.len()]);
+            READ_AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+            return Some(Ok(()));
+        }
+        // A new block from the request on: the reads after it in the file
+        // are the ones the head order takes next.
+        let mut bytes = vec![0u8; block as usize];
+        let mut done = 0;
+        while done < bytes.len() {
+            match self.file.seek_read(&mut bytes[done..], offset + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        bytes.truncate(done);
+        if (done as u64) < len {
+            // Past the file's end: let the plain read say so.
+            return None;
+        }
+        out.copy_from_slice(&bytes[..out.len()]);
+        let n = READ_AHEAD_STATS[1].fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() || n.is_multiple_of(50_000) {
+            tracing::info!(
+                blocks = n,
+                served_from_blocks = READ_AHEAD_STATS[0].load(Ordering::Relaxed),
+                kib = block >> 10,
+                "dstorage: reads served from blocks read ahead (VICTORY_DSTORAGE_READ_AHEAD_KB, 0 off)"
+            );
+        }
+        *self.ahead.lock().unwrap_or_else(|e| e.into_inner()) = Some((offset, Arc::new(bytes)));
+        Some(Ok(()))
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1155,10 +1222,13 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let object = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file = &object.file;
     let started = std::time::Instant::now();
+    if let Some(result) = object.read_through_block(out, request.offset) {
+        READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return result.map_err(|e| from_win32(&e));
+    }
     let mut done = 0;
     let result = loop {
         if done == out.len() {
@@ -1316,6 +1386,39 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
+
+    /// Small reads come from a block read once; reads past it, a big one,
+    /// and the file's end still give the file's bytes.
+    #[test]
+    fn small_reads_are_served_from_a_block_read_ahead() {
+        use super::{File, READ_AHEAD_STATS};
+        use std::os::windows::fs::FileExt;
+        use std::sync::Mutex;
+        use std::sync::atomic::Ordering;
+        let path = std::env::temp_dir().join(format!("victory-readahead-{}.bin", std::process::id()));
+        let content: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
+        let file = File { file: std::fs::File::open(&path).unwrap(), ahead: Mutex::new(None) };
+        let check = |offset: u64, len: usize| {
+            let mut out = vec![0u8; len];
+            match file.read_through_block(&mut out, offset) {
+                Some(r) => r.unwrap(),
+                None => {
+                    file.file.seek_read(&mut out, offset).unwrap();
+                }
+            }
+            assert_eq!(out, content[offset as usize..offset as usize + len], "at {offset}+{len}");
+        };
+        let served = READ_AHEAD_STATS[0].load(Ordering::Relaxed);
+        check(100, 4096);
+        check(5000, 65536); // inside the block just read
+        assert!(READ_AHEAD_STATS[0].load(Ordering::Relaxed) > served);
+        check(2_000_000, 4096); // past it: a new block
+        check(0, 1_000_000); // too big for a block: plain
+        check(content.len() as u64 - 100, 100); // at the end: a short block
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
 
     use super::*;
     use crate::modules::xgameruntime::method;

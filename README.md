@@ -12,8 +12,6 @@ bring your own dump.
 | CPU | Intel i7-4770 |
 | GPU | RTX 3050 8 GB |
 | RAM | 16 GB DDR3 |
-| Disk | HDD |
-| OS | Windows 10 22H2 |
 
 ## Results
 
@@ -29,6 +27,8 @@ run log's frame lines while in the world.
 | test20 | ~1,000 draws | 238 ms (4.2 fps) | |
 | test22 (optimized build) | 15 min: ~1,000 then ~4,700 draws | 178 ms (5.6 fps), then 323 ms (3.1 fps) | |
 | v17 (test25) | 5 min, ~1,800 draws | 257 ms (3.9 fps) | copy-back 62 to 10 ms a frame, loads 1 min 39 s faster |
+| test27 (open world, read-ahead off) | 10 min, ~4,000 draws | 280 ms (3.6 fps) | worst 0.68 s, no freezes over 2 s |
+| test28p (profiling build, texture budget 3.8 GB) | 10 min, ~6,300 draws | 266 ms (3.8 fps) | heaviest scene yet; paging down to 305/s, worst 0.38 s |
 
 **By part of the game (latest build):**
 
@@ -85,18 +85,27 @@ each build into the world and measured it, and kept only what helped.
 12. **Let Windows cache the game's files**: the game opened them without the
     file cache, so loading made thousands of tiny HDD reads a second.
     Launch to world went from 8 min 44 s to 7 min 5 s.
+13. **Gave textures more of the card** (`VICTORY_TEXTURE_BUDGET_MB=3800`, was 3000).
+    In the open world 8,700 textures waited (black) while the card still had
+    1.4 GB of its budget free. With 3,800, paging fell to about 300 a second;
+    some textures still wait in the busiest areas.
+14. **Profiled the CPU** (a diagnostics build, in the world only): the threads
+    that turn the game's draws into PC GPU commands use about 900 ms of CPU a
+    frame across the cores. First fixes: one lookup of a buffer's copy per draw
+    instead of up to three, and less waiting on a shared lock (test29, not
+    measured yet).
 
 ### Set up Windows (the biggest fix for freezes)
 
-13. **Freed space on my SSD** (about 12 GB: old app versions, caches, unused
+15. **Freed space on my SSD** (about 12 GB: old app versions, caches, unused
    programs) so it could hold a page file.
-14. **Put the page file on the SSD first**: C: 18 GB fixed, E: 1 GB growing to
+16. **Put the page file on the SSD first**: C: 18 GB fixed, E: 1 GB growing to
     46 GB (registry `PagingFiles` = `c:\pagefile.sys 18432 18432`,
     `e:\pagefile.sys 1024 47104`, then restart). Windows had been paging to
     the busy HDD. The game's commit peaks near 39 GB, so keep the total above that.
-15. **Kept the game's drive for reading only**: log, shader cache and page file
+17. **Kept the game's drive for reading only**: log, shader cache and page file
     on other drives; game folder excluded from Windows Search and Defender.
-16. **Close browsers and other GPU apps** before playing: free RAM is the wall.
+18. **Close browsers and other GPU apps** before playing: free RAM is the wall.
 
 ### Controller (DualShock 4)
 
@@ -114,6 +123,8 @@ each build into the world and measured it, and kept only what helped.
 | `VICTORY_CARD_METER=1` | saves would not load |
 | `VICTORY_CARD_HASH_WIDE=1`, `VICTORY_WINDOW_KB=1024` | GPU hangs |
 | Other forks (Neptune, ScarlettPort family) on this PC | under 1 fps, or crashed at startup on Windows 10 |
+| Reading ahead in the game's files (`VICTORY_DSTORAGE_READ_AHEAD_KB` 1024 or 128) | 18-64 GB extra read for 20-28% hits; more paging and freezes. Off (`0`) |
+| VIctory-LITE's list of skipped GPU passes (`VICTORY_SKIP_PIPELINES`) | textures black or missing (the list skips the effects-heap defrag), no clear fps gain |
 
 ## Run it
 

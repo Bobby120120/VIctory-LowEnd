@@ -67,6 +67,13 @@ $switches = @{
     # test23/24) stay on our side: no snapshot, compare or copy-back. Turn off
     # (0) if pictures glitch. Older builds ignore it.
     VICTORY_WC_NO_BACK = 1
+    # test26: DirectStorage reads served from blocks read ahead. 1 MiB blocks
+    # (the default) read 64 GB in 12 min for a 28% hit rate and tripled
+    # paging; 128 KiB (test27) read 18 GB in 15 min for a 20% hit rate. Off.
+    VICTORY_DSTORAGE_READ_AHEAD_KB = 0
+    # test27: the VIctory-LITE skip list (VICTORY_SKIP_PIPELINES, 48 passes) left
+    # textures black or missing (it includes the effects-heap defrag) and gave
+    # no clear fps; removed.
     # test20: DirectStorage reads 3 at a time instead of 8 (one a logical CPU).
     # The game streams from a hard drive (D:): fewer reads in flight leave more
     # waiting for the elevator to order by head position, and the decoding
@@ -100,7 +107,9 @@ $switches = @{
     # 8 GB card: cap texture copies at 3 GB. At the default (90 % of the card's
     # budget) the rest pushed it over and 3.7 GB spilled into PC memory, which
     # the card reads slowly. More textures wait (blurrier) in exchange.
-    VICTORY_TEXTURE_BUDGET_MB = 3000
+    # test27 (open world, prologue-skip save): 3000 left 8,700 textures waiting
+    # (black) with the card at 5.7 of 7.2 GB; 3800 uses most of that headroom.
+    VICTORY_TEXTURE_BUDGET_MB = 3800
     # Vertices, indices and constants from the title's allocator ("windows") are
     # read over the bus by every draw; this card sits in a PCIe 2.0 x4 slot
     # (~1.6 GB/s), and test6 had the card 85 % busy at 335-348 ms a frame. Up to

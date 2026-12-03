@@ -1676,13 +1676,15 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = kept.get_mut(index as usize) {
-            // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = std::mem::replace(slot, resource) {
-                crate::host::retire(old);
-            }
+        let old = {
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            kept.get_mut(index as usize).and_then(|slot| std::mem::replace(slot, resource))
+        };
+        // A running submission may still read the old resource through this
+        // slot. Retired after the lock is let go: every recording thread
+        // takes it (test28p: 22 ms a frame waiting, 6 ms of retiring under it).
+        if let Some(old) = old {
+            crate::host::retire(old);
         }
     }
 
@@ -2216,20 +2218,23 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     // (`own_bytes`): the same question `buffer_srv` and `buffer_uav` ask,
     // of the copy they find, so that the copy brought up to date is the
     // one the slot shows.
-    if let Some((base, width)) = buffer_extent(view)
+    // The whole buffer's copy is looked up once for both questions below
+    // (each lookup takes the copies' lock: 40 ms a frame on the recording
+    // threads in test28p, a quarter of it waiting for that lock).
+    let extent = buffer_extent(view);
+    let whole = extent.and_then(|(base, width)| crate::shadow::find(base, width));
+    if let (Some((base, _)), Some(whole)) = (extent, whole.as_ref())
         && let Some((first, count, element, stride, unknown)) = buffer_fields(view)
-        && let Some(whole) = crate::shadow::find(base, width)
         && let Some((start, bytes)) = own_bytes(whole.offset(base), base, first, count, element, stride, unknown)
         && let Some(own) = crate::shadow::exact(start, bytes)
     {
         return Some((own, start, bytes));
     }
     if view_extent()
-        && let Some((base, width)) = buffer_extent(view)
+        && let (Some((base, width)), Some(shadow)) = (extent, whole)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
     {
         return Some((shadow, address, len));
     }
