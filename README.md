@@ -12,7 +12,13 @@ What I changed to get there, and every number measured on this one PC.
 
 Based on [VIctory](https://github.com/Marvisak/VIctory). No game files here: bring your own dump.
 
+**[⬇ Download the latest build](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest)** · [Run it](#run-it) · [Questions and results](https://github.com/Bobby120120/VIctory-LowEnd/discussions)
+
 </div>
+
+**Is this for you?** You have your own Xbox Series dump of the game and a PC that is
+not a high-end one: 16 GB of RAM, an 8 GB card, maybe a hard disk. This fork is
+what it took to get into the world on such a PC, with every change measured.
 
 ---
 
@@ -45,6 +51,7 @@ xychart-beta
 - [What I did to get there](#what-i-did-to-get-there)
 - [What made it worse](#what-made-it-worse)
 - [Run it](#run-it)
+- [Help and results](#help-and-results)
 - [Still open](#still-open)
 
 ## Results
@@ -149,23 +156,44 @@ I undid all of these.
 
 ## Run it
 
-1. **Build** (Rust stable):
+**Needs:** Windows 10 or 11 x64, a CPU with AVX2 (Intel 4th gen / AMD Ryzen or
+newer), a DirectX 12 card, your own Xbox Series dump of the game, and with 16 GB
+of RAM a page file of 24 GB or more, on an SSD if you can (the game commits up to
+39 GB; see [Set up Windows](#3-set-up-windows-the-biggest-fix-for-freezes)).
 
-   ```powershell
-   $env:RUSTFLAGS = '-Ctarget-cpu=native'
-   cargo build --profile fast -p victory
-   ```
+**The quick way (no build):**
 
-2. **Put** `target\fast\victory.exe` in a folder with the Agility SDK's `D3D12\` folder.
-3. **Edit the paths** at the top of [`scripts/lowend/play.ps1`](scripts/lowend/play.ps1)
-   (builds folder, game folder, data and cache folders), then run a build by its folder name:
+1. Download `VIctory-LowEnd-v17.zip` from the [latest release](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest) and unzip it into a folder of its own.
+2. Edit the paths at the top of `play.ps1` (builds folder, game folder, data and cache folders).
+3. In PowerShell, from that folder:
 
    ```powershell
    .\play.ps1 v17     # Series S by default
    ```
 
+Getting into the world takes about 7 minutes with the game on a hard disk.
+
+**Build it yourself** (Rust stable):
+
+```powershell
+$env:RUSTFLAGS = '-Ctarget-cpu=native'
+cargo build --profile fast -p victory
+```
+
+Put `target\fast\victory.exe` in a folder with the Agility SDK's `D3D12\` folder
+(the release zip has one), then run it with [`scripts/lowend/play.ps1`](scripts/lowend/play.ps1) as above.
+
 Every setting the launcher uses has a comment saying why.
 [`scripts/lowend/versions.txt`](scripts/lowend/versions.txt) lists what each version changed.
+
+## Help and results
+
+- **Something broke?** [Open an issue](https://github.com/Bobby120120/VIctory-LowEnd/issues/new/choose)
+  with your CPU, GPU, RAM and the end of your run log.
+- **Got it running?** Post your PC and fps in
+  [Discussions](https://github.com/Bobby120120/VIctory-LowEnd/discussions): results
+  from other low-end PCs show which changes help beyond this one.
+- **A star** helps other low-end PC owners find this.
 
 ## Still open
 
