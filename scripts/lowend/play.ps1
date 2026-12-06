@@ -234,6 +234,11 @@ $switches = @{
 # Left out of the fork's set: VICTORY_CARD_WINDOWS_MB=2048, VICTORY_CARD_BUFFERS_MB=1280
 # and VICTORY_CARD_BUFFERS_MIN_KB=64 reserve ~3.3 GB of the card. Tuned on a 12 GB
 # card; on an 8 GB card they filled it and 20,000 textures waited as black surfaces.
+# test38 tried the heap pass's look at buffer view slots spread over the kept
+# threads (VICTORY_HEAP_WIDE) with 3 kept threads (VICTORY_WIDE_THREADS): worse.
+# The pass took 51-55 ms for ~22,800 slots (test37: 33 ms on one thread), the
+# threads queued on the heap's lock, and copies took ~1.5 ms a MB (1.0 before).
+# The code was taken out again.
 # A build whose folder ends in "p" is a diagnostics build run to be profiled: the
 # sampling profiler on, its report on D: (C: is nearly full; its default is %TEMP%).
 if ($Version -like '*p') {
