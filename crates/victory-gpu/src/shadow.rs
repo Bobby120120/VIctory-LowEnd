@@ -437,6 +437,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
+///
+/// (test35 kept room for windows in the texture queue and let them go up
+/// to 97 hundredths of the budget: the card was lost 2.5 minutes into the
+/// world, an MMU fault in a shader; test37, the same without windows on
+/// the card, ran 15 minutes.)
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
@@ -2694,6 +2699,11 @@ pub(crate) fn let_go_idle() {
         if now >= SAID.load(Ordering::Relaxed) + 30_000 {
             SAID.store(now, Ordering::Relaxed);
             let (mut alive, mut alive_bytes, mut held, mut held_bytes) = (0u64, 0u64, 0u64, 0u64);
+            // Where a smaller window would give memory back: below the lowest
+            // ask; above the highest in windows only asked with a length (an
+            // ask without one reads on to the end); and the windows with such
+            // asks (what `VICTORY_WINDOW_TAILS=1` cuts).
+            let (mut below, mut above, mut unsized_n, mut unsized_bytes) = (0u64, 0u64, 0u64, 0u64);
             for s in map.values() {
                 alive += 1;
                 alive_bytes += s.len;
@@ -2704,11 +2714,26 @@ pub(crate) fn let_go_idle() {
                     held += 1;
                     held_bytes += s.len;
                 }
+                let (low, high) = (s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed));
+                if low != u64::MAX {
+                    below += low.saturating_sub(s.start).min(s.len);
+                }
+                if s.unsized_asks.load(Ordering::Relaxed) > 0 {
+                    unsized_n += 1;
+                    unsized_bytes += s.len;
+                } else {
+                    above += (s.start + s.len).saturating_sub(high.max(s.start)).min(s.len);
+                }
             }
             tracing::info!(
-                "windows of title memory alive: {alive} ({} MB); idle but held by a descriptor slot only: {held} ({} MB)",
+                "windows of title memory alive: {alive} ({} MB); idle but held by a descriptor slot only: {held} ({} MB); \
+                 below their lowest ask {} MB, above their highest in windows asked only with a length {} MB; \
+                 asked without a length: {unsized_n} ({} MB)",
                 alive_bytes >> 20,
-                held_bytes >> 20
+                held_bytes >> 20,
+                below >> 20,
+                above >> 20,
+                unsized_bytes >> 20
             );
         }
         let idle: Vec<(u64, u64)> = map

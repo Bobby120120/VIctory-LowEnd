@@ -32,7 +32,7 @@ what it took to get into the world on such a PC, with every change measured.
 |---|:---:|
 | Menus and loading screens | **30** (the game's own cap) |
 | In the world, light areas | **3.9 - 5.6** |
-| In the world, busy areas | **3.1 - 3.8** |
+| In the world, busy areas | **3.3 - 4.6** |
 | Cutscenes | **~3.5** |
 | Launch to the world | **~7 min** (game on an HDD) |
 
@@ -40,9 +40,9 @@ what it took to get into the world on such a PC, with every change measured.
 
 ```mermaid
 xychart-beta
-    x-axis ["test9", "test20", "test22", "v17", "test27", "test28p"]
+    x-axis ["test9", "test20", "test22", "v17", "test27", "test28p", "v18"]
     y-axis "fps" 0 --> 5
-    bar [1.9, 3.0, 3.1, 3.5, 3.6, 3.8]
+    bar [1.9, 3.0, 3.1, 3.5, 3.6, 3.8, 4.6]
 ```
 
 ## Contents
@@ -56,8 +56,9 @@ xychart-beta
 
 ## Results
 
-Series S profile, PC FidelityFX upscaler (1280x720 to 1920x1080). Medians of the
-run log's frame lines while in the world.
+Series S profile, PC FidelityFX upscaler (1280x720 to 1920x1080; from test36 the
+game renders at half its output size). Medians of the run log's frame lines while
+in the world.
 
 | Build | Scene | Median frame | Notes |
 |---|---|---|---|
@@ -69,6 +70,8 @@ run log's frame lines while in the world.
 | **v17** (test25) | ~1,800 draws | 257 ms (3.9 fps) | copy-back 62 to 10 ms a frame, loads 1 min 39 s faster |
 | test27 (open world) | ~4,000 draws | 280 ms (3.6 fps) | worst frame 0.68 s |
 | test28p (profiling build) | ~6,300 draws | 266 ms (3.8 fps) | heaviest scene yet; paging down to 305/s, worst frame 0.38 s |
+| test36 | ~6,200 draws | 306 ms (3.3 fps) | packed render targets, half render scale; 401 ms in the first 5 min (paging) |
+| **v18** (test37) | ~4,600 draws | 217 ms (4.6 fps) | + every game buffer on the card; no frame over 2 s in the last 10 min |
 
 <details>
 <summary><b>Overall, 15 minutes in the world (test22)</b></summary>
@@ -84,7 +87,7 @@ run log's frame lines while in the world.
 
 ## What I did to get there
 
-I tested one change at a time (about 30 test builds), played each into the
+I tested one change at a time (about 37 test builds), played each into the
 world, measured it, and kept only what helped.
 
 ### 1. Made it run at all
@@ -128,17 +131,28 @@ world, measured it, and kept only what helped.
     instead of up to three, and less waiting on a shared lock (test29, not
     measured yet).
 
+15. **Kept every game buffer's copy on the card** (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
+    `VICTORY_CARD_CHANGED_LIST=1`): buffers under 1 MiB were read from PC RAM over
+    the PCIe 2.0 x4 slot every frame. With them on the card, frames went from
+    331-355 ms (test33) to 217 ms (test37).
+16. **Packed render targets** (`VICTORY_E5_TARGETS=r11g11b10`): the console's
+    shared-exponent color targets were stood in by 64-bit float ones; a packed
+    32-bit float format halves what they cost the card.
+17. **Rendered at half size** (`VICTORY_RENDER_SCALE=0.5`, from Keel62155/VIctoryUnified):
+    sets the game's own FidelityFX render scale. Only for the build it was made
+    for (`crates/victory-loader/src/hooks.rs` checks the build and every byte first).
+
 ### 3. Set up Windows (the biggest fix for freezes)
 
-15. **Freed space on my SSD** (about 12 GB: old app versions, caches, unused
+18. **Freed space on my SSD** (about 12 GB: old app versions, caches, unused
     programs) so it could hold a page file.
-16. **Put the page file on the SSD first**: C: 18 GB fixed, E: 1 GB growing to
+19. **Put the page file on the SSD first**: C: 18 GB fixed, E: 1 GB growing to
     46 GB (registry `PagingFiles` = `c:\pagefile.sys 18432 18432`,
     `e:\pagefile.sys 1024 47104`, then restart). Windows had been paging to
     the busy HDD. The game's commit peaks near 39 GB, so keep the total above that.
-17. **Kept the game's drive for reading only**: log, shader cache and page file
+20. **Kept the game's drive for reading only**: log, shader cache and page file
     on other drives; game folder excluded from Windows Search and Defender.
-18. **Closed browsers and other GPU apps** before playing: free RAM is the wall.
+21. **Closed browsers and other GPU apps** before playing: free RAM is the wall.
 
 ## What made it worse
 
@@ -152,6 +166,8 @@ I undid all of these.
 | `VICTORY_CARD_HASH_WIDE=1`, `VICTORY_WINDOW_KB=1024` | GPU hangs |
 | Reading ahead in the game's files (`VICTORY_DSTORAGE_READ_AHEAD_KB` 1024 or 128) | 18-64 GB extra read for 20-28% hits; more paging and freezes |
 | VIctory-LITE's list of skipped GPU passes (`VICTORY_SKIP_PIPELINES`) | textures black or missing, no clear fps gain |
+| `VICTORY_CARD_WINDOWS_MB=512` (the game's memory windows on the card) | card lost 2.5 min into the world (MMU fault in a shader) |
+| `VICTORY_COPY_CHANGED=1` (send only changed bytes) | copies took 72-139 ms a frame, 35-52 without (test33) |
 | Other forks (Neptune, ScarlettPort family) on this PC | under 1 fps, or crashed at startup |
 
 ## Run it
@@ -163,12 +179,12 @@ of RAM a page file of 24 GB or more, on an SSD if you can (the game commits up t
 
 **The quick way (no build):**
 
-1. Download `VIctory-LowEnd-v17.zip` from the [latest release](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest) and unzip it into a folder of its own.
+1. Download `VIctory-LowEnd-v18.zip` from the [latest release](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest) and unzip it into a folder of its own.
 2. Edit the paths at the top of `play.ps1` (builds folder, game folder, data and cache folders).
 3. In PowerShell, from that folder:
 
    ```powershell
-   .\play.ps1 v17     # Series S by default
+   .\play.ps1 v18     # Series S by default
    ```
 
 Getting into the world takes about 7 minutes with the game on a hard disk.
@@ -199,6 +215,8 @@ Every setting the launcher uses has a comment saying why.
 
 - **RAM is the wall**: 0.3-1.9 GB free in the world, and the busiest areas page.
 - **The HDD**: the game's own reads keep it busy; an SSD for the 208 GB game would help most.
+- **The CPU**: with v18 the card is about 55% busy; turning the game's draws into
+  PC GPU commands is now the limit.
 - **Card memory**: in the busiest open-world areas some textures still wait. Smaller
   textures for 8 GB cards are next.
 

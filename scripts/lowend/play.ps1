@@ -110,6 +110,48 @@ $switches = @{
     # test27 (open world, prologue-skip save): 3000 left 8,700 textures waiting
     # (black) with the card at 5.7 of 7.2 GB; 3800 uses most of that headroom.
     VICTORY_TEXTURE_BUDGET_MB = 3800
+    # test30: block-compressed world textures kept within 1024x1024 (their
+    # larger levels get no card memory and are not detiled). At 720p the
+    # largest levels are rarely seen. Remove for full-size textures.
+    # test30 at 1024: 1,900 big textures fit in 212 MB, but 8,200 smaller ones
+    # still waited (card at 6.3 of 7.1 GB). 512, and level by level from
+    # 256 KB (was 1 MB), so the 1024 textures are capped too. That run (512 +
+    # 256 KB) loaded in 4 min, card 3.6 GB, then the GPU hung 1.5 min in:
+    # floor back to 1 MB to tell which of the two did it. 512 + 1 MB hung the
+    # GPU too, seconds into the world (0x887A0006, no fault address), so 512
+    # is the cause: back to 1024, which ran 15 min without a hang.
+    VICTORY_TEXTURE_MAX_DIM = 1024
+    # test31 tried VICTORY_WINDOW_TAILS=1 (windows of root views start at
+    # their lowest ask): no hang, but no RAM back either: 657 windows, 2.7 GB,
+    # as without it (those windows were whole 4 MiB cells all the same). Of
+    # the 2.7 GB, about 0.9 GB is never asked for (546 MB below the lowest
+    # ask, 363 MB above the highest in windows asked with a length).
+    # test32 (test31's exe): tails together with a 1 MiB grid for windows
+    # asked with a length, which the code says tails need (on the 4 MiB grid
+    # such an ask makes the whole cell, and root views then take that). The
+    # 1 MiB grid was blamed for test18's GPU hang, but that run also rebuilt
+    # 1,700 pipelines under memory pressure: the cause was never shown.
+    # Result: no hang, but worse: 2,042 windows holding 3.1 GB (test31: 657,
+    # 2.7 GB). Asks with different ranges each made a window of their own over
+    # the same memory. Both off again.
+    # test33 (test31's exe), switches the code has but leaves off. With
+    # Claude closed test31 was card-bound: 98% busy, 135 ms a frame on the
+    # card, behind a PCIe 2.0 x4 link.
+    # Card refreshes send only the bytes that changed, not whole written
+    # pages (the code's note: ~78 MB a frame to the card before).
+    # test33: off again. Comparing bytes made "copies" 72-139 ms a frame
+    # (test31: 35-52 ms) and still sent 60-72 MB.
+    # VICTORY_COPY_CHANGED = 1
+    # A range refreshed once in a submission is not refreshed again in it
+    # (23-29 ms a frame of the submitting thread in upstream's runs).
+    VICTORY_REFRESH_ONCE = 1
+    # Guarded view memory stays known: fewer failed kernel askings (6-8 ms).
+    VICTORY_VIEW_KNOWN = 1
+    # The present waits in our queue instead of blocking the title, which
+    # records the next frame meanwhile.
+    VICTORY_ASYNC_PRESENT = 1
+    # What shaders wrote to card copies is merged on several threads.
+    VICTORY_WIDE_MERGE = 1
     # Vertices, indices and constants from the title's allocator ("windows") are
     # read over the bus by every draw; this card sits in a PCIe 2.0 x4 slot
     # (~1.6 GB/s), and test6 had the card 85 % busy at 335-348 ms a frame. Up to
@@ -117,8 +159,7 @@ $switches = @{
     # card's budget free for textures). The fork's 8 GB note below was about
     # 2048 MB plus two other reservations (3.3 GB in all).
     # test7 had it at 512: frames slower (552 ms median), cause not split out yet.
-    # Off for test8 to compare.
-    # VICTORY_CARD_WINDOWS_MB = 512
+    # Off for test8 to compare. On again from test35 (see the test35 block).
     # The card's time by kind of list, a table every 256 frames (cheap: two
     # timestamps a list), to see what the card's 85 % is spent on.
     # Never on for playing: with it the save failed to load ("Couldn't load",
@@ -160,6 +201,33 @@ $switches = @{
     # still refused: alpha transmission prefilter, effects heap defrag (several
     # console waves a group), and cascade shadows for alpha (not translated).
     VICTORY_WAVE_WIDE = 'last'
+    # test35 (new code: room kept for windows, identical buffer views not made
+    # again, E5 stand-in switch, render scale). test33 had the card 89-98 %
+    # busy, its own memory 5 % busy and 1.2 GB/s crossing the PCIe 2.0 x4 bus:
+    # shaders waiting on PC memory.
+    # Windows on the card again (test7 was slower, but RAM paging ruled that
+    # run). The texture queue now keeps their room, so textures no longer
+    # fill the card first.
+    # test35 with all five new settings: card lost 2.5 min into the world
+    # (nvlddmkm "SM Warp Exception: MMU Fault", 0x887A0006, no DRED address).
+    # Bisect: test36 had group B only (E5, render scale; the SAME_VIEWS skip
+    # never fired and was taken out): 15 min, no crash, 306 ms median in the
+    # 10 min window. test37 added the two buffer switches below: 15 min, no
+    # crash, 217 ms median (4.6 fps). So windows on the card crashed test35:
+    # keep this off (the room-keeping code for them was taken out for v18).
+    # VICTORY_CARD_WINDOWS_MB = 512
+    # Every title buffer's copy on the card, not only those of 1 MiB and more
+    # (~3,700 small buffers, ~30 MB, each load and atomic over the bus), with
+    # the list of changed copies instead of a walk over all ~3,900 at every
+    # submission. Both untested in a game before.
+    VICTORY_CARD_BUFFERS_MIN_KB = 64
+    VICTORY_CARD_CHANGED_LIST = 1
+    # Packed 11/11/10-bit float for the title's R9G9B9E5 targets: half the
+    # memory of 16-bit RGBA. Remove if the sky or lighting bands.
+    VICTORY_E5_TARGETS = 'r11g11b10'
+    # The world drawn at half the output size and upscaled by the title's
+    # FSR (it draws at 2/3 by default). Softer picture. Remove to compare.
+    VICTORY_RENDER_SCALE = '0.5'
     # (VICTORY_FRAME_LOG=1 measured the load once, 2026-11-26: off again, it writes
     # a line for every long frame to D:, the drive the game streams from.)
 }

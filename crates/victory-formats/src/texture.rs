@@ -581,8 +581,26 @@ impl Layout {
         self.mips.get(mip as usize).map_or(0, |m| m.depth)
     }
 
+    /// The bytes from the start of tiled memory that hold mip `mip` and
+    /// every smaller one: what [`Layout::detile`] needs of it for that mip.
+    /// The levels of a one-slice texture lie smallest first (the tail
+    /// block, then the others up to mip 0), so a texture kept to its
+    /// smaller levels can be read only up to there. [`Layout::size`] for
+    /// arrays and volumes.
+    pub fn bytes_through(&self, mip: u32) -> u64 {
+        let m = mip as usize;
+        if self.slices != 1 || self.desc.dimension == Dimension::Tex3d || m >= self.mips.len() {
+            return self.size;
+        }
+        if m >= self.first_tail_mip as usize {
+            return self.alignment.min(self.slice_size);
+        }
+        if m == 0 { self.slice_size } else { self.mips[m - 1].offset }
+    }
+
     /// Copies one subresource out of tiled memory (the whole texture,
-    /// [`Layout::size`] bytes) into linear rows: mip `mip` of array slice
+    /// [`Layout::size`] bytes, or [`Layout::bytes_through`] that mip) into
+    /// linear rows: mip `mip` of array slice
     /// `slice` (3D: every depth slice of the mip, `slice` 0). Rows are
     /// `row_pitch` bytes apart, depth slices `depth_pitch`.
     pub fn detile(
@@ -650,7 +668,7 @@ impl Layout {
         } else {
             (dst.len(), src.len())
         };
-        if tiled_len < self.size as usize || linear_len < need || row_pitch < bytes {
+        if tiled_len < self.bytes_through(mip) as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
@@ -1075,6 +1093,28 @@ mod tests {
         // Blocks row by row: (16, 0) is the second block, (0, 16) the third.
         assert_eq!(l.offset(0, 16, 0, 0), Ok(4096));
         assert_eq!(l.offset(0, 0, 16, 0), Ok(8192));
+    }
+
+    /// Each mip detiles the same from memory cut at [`Layout::bytes_through`]
+    /// as from the whole texture, and a cut one byte shorter is refused.
+    #[test]
+    fn a_mip_detiles_from_memory_up_to_its_end() {
+        for swizzle in [Swizzle::SW_64KB_D, Swizzle::SW_4KB_S] {
+            let l = Layout::new(&desc(256, 128, 9, 16, swizzle)).unwrap();
+            let tiled: Vec<u8> = (0..l.size).map(|i| (i % 251) as u8).collect();
+            for mip in 0..9 {
+                let m = &l.mips[mip as usize];
+                let pitch = (m.width * 16) as usize;
+                let len = pitch * m.height as usize;
+                let (mut whole, mut cut) = (vec![0u8; len], vec![0u8; len]);
+                l.detile(&tiled, mip, 0, &mut whole, pitch, len).unwrap();
+                let end = l.bytes_through(mip) as usize;
+                l.detile(&tiled[..end], mip, 0, &mut cut, pitch, len).unwrap();
+                assert_eq!(whole, cut, "{swizzle:?} mip {mip}");
+                assert!(l.detile(&tiled[..end - 1], mip, 0, &mut cut, pitch, len).is_err());
+            }
+            assert_eq!(l.bytes_through(0), l.size);
+        }
     }
 
     /// A 256x256 BC7 chain in 64 KiB `D`: one tail block holding mips 1-8,

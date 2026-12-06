@@ -61,6 +61,10 @@ pub(crate) struct Staging {
     /// Levels on demand (`crate::tiles`): the texture's host copy was made
     /// without memory of its own when the staging buffer was made.
     on_demand: bool,
+    /// For such a texture: the levels the size cap leaves out ([`over_cap`],
+    /// from level 0 up). The staging buffer has no room for them and they
+    /// are never detiled or uploaded.
+    capped: u32,
     /// For such a texture: the levels that were the title's at the last
     /// detiling (a bit a level; the staging buffer holds zeros for the
     /// others), and what that was judged by ([`Staging::judgement`]).
@@ -869,6 +873,10 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
+        // The size cap's levels: no room in the staging buffer, no tiles.
+        if i < 32 && staging.capped & (1 << i) != 0 {
+            continue;
+        }
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
@@ -1098,7 +1106,15 @@ impl Staging {
     /// levels from the smallest up, level 0 last:
     /// `victory_formats::texture::Layout`.) A texture this cannot tell
     /// the levels of holds them all.
-    fn held_levels(&self, [first, limit]: [u64; 2]) -> u32 {
+    fn held_levels(&self, judged: [u64; 2]) -> u32 {
+        // The size cap: its levels are left out like levels the title does
+        // not hold (no tiles, not shown); they have no room in the staging
+        // buffer either. The last level is never one of them.
+        self.title_levels(judged) & !self.capped
+    }
+
+    /// [`Staging::held_levels`] before the size cap.
+    fn title_levels(&self, [first, limit]: [u64; 2]) -> u32 {
         let mips = &self.layout.mips;
         if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
             return u32::MAX;
@@ -1194,7 +1210,12 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
-        let size = self.layout.size as usize;
+        // With the size cap only up to the end of the largest level kept:
+        // the capped levels are the last bytes of the texture and are
+        // neither watched, read, hashed nor waited for (a texture whose
+        // capped levels are not streamed in yet counts as whole).
+        let kept = self.capped.trailing_ones();
+        let size = if kept > 0 { self.layout.bytes_through(kept) } else { self.layout.size } as usize;
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
@@ -1384,6 +1405,9 @@ impl Staging {
         }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
+            if mip < 32 && self.capped & (1 << mip) != 0 {
+                continue;
+            }
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             let len = pitch * rows as usize * f.Depth as usize;
@@ -1402,6 +1426,58 @@ impl Staging {
                 return;
             }
         }
+    }
+}
+
+/// The size cap for an 8 GB card (`VICTORY_TEXTURE_MAX_DIM`, in texels, 256
+/// at least; off when unset): the levels of a block-compressed texture
+/// wider or taller than this get no card memory, are not detiled, and are
+/// not shown (views start at the first level within it). Only for textures
+/// made level by level (`crate::tiles`). In test27/28p the open world left
+/// 7,400-8,700 textures waiting (black) for card memory; halving the large
+/// ones gives back three quarters of their bytes.
+pub(crate) fn max_dim() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_TEXTURE_MAX_DIM").ok()?.trim().parse::<u32>().ok()?.max(256);
+        tracing::info!(cap, "block-compressed textures are kept within this size (VICTORY_TEXTURE_MAX_DIM)");
+        Some(cap)
+    })
+}
+
+/// The levels [`max_dim`] leaves out of a texture of `width` x `height`
+/// texels, `levels` levels and `block` texels a block side, a bit a level.
+pub(crate) fn over_cap(width: u32, height: u32, levels: u32, block: u32) -> u32 {
+    max_dim().map_or(0, |cap| capped_levels(width, height, levels, block, cap))
+}
+
+/// [`over_cap`] for a given cap. Only block-compressed textures with sides
+/// of powers of two and four levels or more (materials of the world, not
+/// screens, interface or fonts); the last level is always kept.
+fn capped_levels(width: u32, height: u32, levels: u32, block: u32, cap: u32) -> u32 {
+    if block != 4 || levels < 4 || !width.is_power_of_two() || !height.is_power_of_two() {
+        return 0;
+    }
+    (0..levels.min(32) - 1)
+        .take_while(|&level| (width >> level) > cap || (height >> level) > cap)
+        .fold(0, |over, level| over | 1 << level)
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::capped_levels;
+
+    #[test]
+    fn large_compressed_levels_are_capped() {
+        // 4096x2048, 13 levels, cap 1024: levels 0 (4096) and 1 (2048) out.
+        assert_eq!(capped_levels(4096, 2048, 13, 4, 1024), 0b11);
+        // Within the cap, uncompressed, few levels, or not a power of two: whole.
+        assert_eq!(capped_levels(1024, 1024, 11, 4, 1024), 0);
+        assert_eq!(capped_levels(4096, 4096, 13, 1, 1024), 0);
+        assert_eq!(capped_levels(4096, 4096, 3, 4, 1024), 0);
+        assert_eq!(capped_levels(1920, 1080, 11, 4, 1024), 0);
+        // The last level is always kept.
+        assert_eq!(capped_levels(4096, 4096, 4, 4, 256), 0b111);
     }
 }
 
@@ -1764,6 +1840,22 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
             Some(&mut total),
         );
     }
+    // The size cap's levels come first (level 0 up) and are never written:
+    // the staging buffer starts at the first level kept (offsets stay
+    // 512-aligned). A 4096x4096 texture capped at 1024 stages 1/16 of it.
+    let capped = if on_demand && count == u32::from(d.MipLevels) {
+        over_cap(layout.desc.width, layout.desc.height, count, layout.desc.block)
+    } else {
+        0
+    };
+    let first = capped.trailing_ones() as usize;
+    if first > 0 && first < footprints.len() {
+        let skip = footprints[first].Offset;
+        for f in &mut footprints[first..] {
+            f.Offset -= skip;
+        }
+        total -= skip;
+    }
     // Not named: a piece of a slab other textures share.
     let buffer = Buffer::new(total)?;
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
@@ -1783,6 +1875,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         on_demand,
+        capped,
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
