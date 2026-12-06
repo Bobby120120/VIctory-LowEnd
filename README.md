@@ -56,34 +56,20 @@ xychart-beta
 
 ## Results
 
-Series S profile, PC FidelityFX upscaler (1280x720 to 1920x1080; from test36 the
-game renders at half its output size). Medians of the run log's frame lines while
-in the world.
+Median fps in the world, Series S profile. Higher is better.
 
-| Build | Scene | Median frame | Notes |
-|---|---|---|---|
-| First working build | cutscene | 273-290 ms (3.5 fps) | 1-3.7 s freezes from paging |
-| test9 | busy, ~4,500 draws | 536 ms (1.9 fps) | |
-| v15 | light, ~630 draws | 153 ms (6.5 fps) | best light scene |
-| test20 + page file on the SSD | ~4,000 draws | 337 ms (3.0 fps) | no multi-second freezes |
-| test22 (optimized build) | ~1,000 then ~4,700 draws | 178 ms (5.6 fps), then 323 ms (3.1 fps) | |
-| **v17** (test25) | ~1,800 draws | 257 ms (3.9 fps) | copy-back 62 to 10 ms a frame, loads 1 min 39 s faster |
-| test27 (open world) | ~4,000 draws | 280 ms (3.6 fps) | worst frame 0.68 s |
-| test28p (profiling build) | ~6,300 draws | 266 ms (3.8 fps) | heaviest scene yet; paging down to 305/s, worst frame 0.38 s |
-| test36 | ~6,200 draws | 306 ms (3.3 fps) | packed render targets, half render scale; 401 ms in the first 5 min (paging) |
-| **v18** (test37) | ~4,600 draws | 217 ms (4.6 fps) | + every game buffer on the card; no frame over 2 s in the last 10 min |
-
-<details>
-<summary><b>Overall, 15 minutes in the world (test22)</b></summary>
-
-| | |
-|---|---|
-| Median | 3.2 fps (314 ms a frame) |
-| Average | 2.1 fps |
-| Range of 5-minute stretches | 3.1 to 5.6 fps |
-| Worst frame | 6.9 s once in the first minutes; 3.4 s after that |
-
-</details>
+| Build | Scene | fps |
+|---|---|:---:|
+| First working build | cutscene | 3.5 |
+| test9 | busy | 1.9 |
+| v15 | light | 6.5 |
+| test20 | busy | 3.0 |
+| test22 | light / busy | 5.6 / 3.1 |
+| **v17** | medium | **3.9** |
+| test27 | busy | 3.6 |
+| test28p | very busy | 3.8 |
+| test36 | very busy | 3.3 |
+| **v18** | busy | **4.6** |
 
 ## What I did to get there
 
