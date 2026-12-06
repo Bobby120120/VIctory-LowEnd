@@ -16,34 +16,17 @@ Based on [VIctory](https://github.com/Marvisak/VIctory). No game files here: bri
 
 </div>
 
-**Is this for you?** You have your own Xbox Series dump of the game and a PC that is
-not a high-end one: 16 GB of RAM, an 8 GB card, maybe a hard disk. This fork is
-what it took to get into the world on such a PC, with every change measured.
-
 ---
 
-## At a glance
+## My PC
 
-| CPU | GPU | RAM |
-|:---:|:---:|:---:|
-| Intel i7-4770 | RTX 3050 8 GB | 16 GB DDR3 |
-
-| Where | fps |
-|---|:---:|
-| Menus and loading screens | **30** (the game's own cap) |
-| In the world, light areas | **3.9 - 5.6** |
-| In the world, busy areas | **3.3 - 4.6** |
-| Cutscenes | **~3.5** |
-| Launch to the world | **~7 min** (game on an HDD) |
-
-**Busy areas, by build** (median fps, 4,000+ draws a frame):
-
-```mermaid
-xychart-beta
-    x-axis ["test9", "test20", "test22", "v17", "test27", "test28p", "v18"]
-    y-axis "fps" 0 --> 5
-    bar [1.9, 3.0, 3.1, 3.5, 3.6, 3.8, 4.6]
-```
+| Part | What |
+|---|---|
+| CPU | Intel i7-4770 (4 cores, 8 threads) |
+| GPU | NVIDIA RTX 3050 8 GB, in a PCIe 2.0 x4 slot |
+| RAM | 16 GB DDR3, single channel |
+| Game drive | hard disk |
+| OS | Windows 10 |
 
 ## Contents
 
@@ -53,7 +36,6 @@ xychart-beta
 - [Run it](#run-it)
 - [Keyboard](#keyboard)
 - [Help and results](#help-and-results)
-- [Still open](#still-open)
 
 ## Results
 
@@ -174,15 +156,6 @@ Every setting the launcher uses has a comment saying why.
   [Discussions](https://github.com/Bobby120120/VIctory-LowEnd/discussions): results
   from other low-end PCs show which changes help beyond this one.
 - **A star** helps other low-end PC owners find this.
-
-## Still open
-
-- **RAM is the wall**: 0.3-1.9 GB free in the world, and the busiest areas page.
-- **The HDD**: the game's own reads keep it busy; an SSD for the 208 GB game would help most.
-- **The CPU**: with v18 the card is about 55% busy; turning the game's draws into
-  PC GPU commands is now the limit.
-- **Card memory**: in the busiest open-world areas some textures still wait. Smaller
-  textures for 8 GB cards are next.
 
 ---
 
