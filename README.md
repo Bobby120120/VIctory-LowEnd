@@ -22,9 +22,9 @@ Based on [VIctory](https://github.com/Marvisak/VIctory). No game files here: bri
 
 | Part | What |
 |---|---|
-| CPU | Intel i7-4770 (4 cores, 8 threads) |
-| GPU | NVIDIA RTX 3050 8 GB, in a PCIe 2.0 x4 slot |
-| RAM | 16 GB DDR3, single channel |
+| CPU | Intel i7-4770 |
+| GPU | RTX 3050 |
+| RAM | 16 GB DDR3 |
 | Game drive | hard disk |
 | OS | Windows 10 |
 
