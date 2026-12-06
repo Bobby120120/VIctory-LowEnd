@@ -51,6 +51,7 @@ xychart-beta
 - [What I did to get there](#what-i-did-to-get-there)
 - [What made it worse](#what-made-it-worse)
 - [Run it](#run-it)
+- [Keyboard](#keyboard)
 - [Help and results](#help-and-results)
 - [Still open](#still-open)
 
@@ -73,72 +74,30 @@ Median fps in the world, Series S profile. Higher is better.
 
 ## What I did to get there
 
-I tested one change at a time (about 37 test builds), played each into the
-world, measured it, and kept only what helped.
+One change at a time (about 37 test builds), each played into the world and
+measured; I kept only what helped. Every setting is explained in
+[`play.ps1`](scripts/lowend/play.ps1).
 
-### 1. Made it run at all
+- **Made it start:** the D3D12 Agility SDK beside the exe (Windows 10 needs it),
+  the game's hang watchdog off (slow loading tripped it), the Series S black
+  screen fixed.
+- **Less waiting:** shader results read a frame ahead, each new shader waited
+  for once, nothing copied back that the game never reads, fewer lock waits.
+- **Less for the card and the slow PCIe slot:** every game buffer kept on the
+  card, packed render targets, the game rendered at half size, more card memory
+  for textures.
+- **Faster loading:** Windows' file cache for the game's files, 3 DirectStorage
+  workers, nearest reads first on the hard disk.
+- **An optimized build** for the CPU (whole-program optimization).
 
-1. **Added the D3D12 Agility SDK beside the exe** (`D3D12\`, SDK 620; exports in
-   `apps/victory/build.rs`). Without it, Windows 10's own D3D12 refused the
-   game's root signatures and it crashed during startup.
-2. **Switched off the game's hang watchdog** (`crates/victory-game/src/watchdog.rs`).
-   Loading is slow enough here that the game thought it froze and crashed
-   itself on purpose.
-3. **Answered the game's rpcrt4 calls** (`crates/victory-hle/src/modules/rpcrt4.rs`).
-4. **Fixed the Series S black screen**: both present planes are drawn (world
-   under menus/HUD); only the first was shown before.
+### Set up Windows
 
-### 2. Raised the frame rate
+The biggest fix for freezes:
 
-5. **Stopped needless waits**: a copy that missed once had switched off reading
-   ahead for the whole run (165-227 ms of waiting a frame).
-6. **Read small copies of shader results a frame ahead**
-   (`VICTORY_COPY_STALE_SMALL=1`): removed 250-340 ms of waiting a frame.
-7. **Cut lock contention**: lock-free descriptor checks, buffer copies made
-   outside the lookup lock, freed GPU objects released on their own thread.
-8. **Got textures to stream in** with `VICTORY_PAGE_WRITES=1`, 3 DirectStorage
-   workers (`VICTORY_DSTORAGE_WORKERS=3`) and nearest-read-first ordering for the HDD.
-9. **Built it optimized for my CPU** (`cargo build --profile fast` with
-   `RUSTFLAGS=-Ctarget-cpu=native`: whole-program optimization).
-10. **Waited for each new shader once, not every frame** (`VICTORY_PIPELINE_WAIT_ONCE`, on).
-11. **Stopped copying back what the game never reads** (`VICTORY_WC_NO_BACK=1`):
-    94% of what shaders wrote went into memory the game marks write-combined,
-    which its CPU does not read back. Copy-back went from 62 to 10 ms a frame.
-12. **Let Windows cache the game's files**: the game opened them without the
-    file cache, so loading made thousands of tiny HDD reads a second.
-    Launch to world went from 8 min 44 s to 7 min 5 s.
-13. **Gave textures more of the card** (`VICTORY_TEXTURE_BUDGET_MB=3800`, was 3000).
-    In the open world 8,700 textures waited (black) while the card still had
-    1.4 GB of its budget free. With 3,800, paging fell to about 300 a second;
-    some textures still wait in the busiest areas.
-14. **Profiled the CPU** (a diagnostics build, in the world only): the threads
-    that turn the game's draws into PC GPU commands use about 900 ms of CPU a
-    frame across the cores. First fixes: one lookup of a buffer's copy per draw
-    instead of up to three, and less waiting on a shared lock (test29, not
-    measured yet).
-
-15. **Kept every game buffer's copy on the card** (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
-    `VICTORY_CARD_CHANGED_LIST=1`): buffers under 1 MiB were read from PC RAM over
-    the PCIe 2.0 x4 slot every frame. With them on the card, frames went from
-    331-355 ms (test33) to 217 ms (test37).
-16. **Packed render targets** (`VICTORY_E5_TARGETS=r11g11b10`): the console's
-    shared-exponent color targets were stood in by 64-bit float ones; a packed
-    32-bit float format halves what they cost the card.
-17. **Rendered at half size** (`VICTORY_RENDER_SCALE=0.5`, from Keel62155/VIctoryUnified):
-    sets the game's own FidelityFX render scale. Only for the build it was made
-    for (`crates/victory-loader/src/hooks.rs` checks the build and every byte first).
-
-### 3. Set up Windows (the biggest fix for freezes)
-
-18. **Freed space on my SSD** (about 12 GB: old app versions, caches, unused
-    programs) so it could hold a page file.
-19. **Put the page file on the SSD first**: C: 18 GB fixed, E: 1 GB growing to
-    46 GB (registry `PagingFiles` = `c:\pagefile.sys 18432 18432`,
-    `e:\pagefile.sys 1024 47104`, then restart). Windows had been paging to
-    the busy HDD. The game's commit peaks near 39 GB, so keep the total above that.
-20. **Kept the game's drive for reading only**: log, shader cache and page file
-    on other drives; game folder excluded from Windows Search and Defender.
-21. **Closed browsers and other GPU apps** before playing: free RAM is the wall.
+- **A page file on the SSD**, 24 GB or more in all (the game commits up to 39 GB).
+- **The game's drive for reading only:** log, shader cache and page file on
+  other drives; the game folder left out of Windows Search and Defender.
+- **Browsers and other GPU apps closed** before playing: free RAM is the wall.
 
 ## What made it worse
 
@@ -161,7 +120,7 @@ I undid all of these.
 **Needs:** Windows 10 or 11 x64, a CPU with AVX2 (Intel 4th gen / AMD Ryzen or
 newer), a DirectX 12 card, your own Xbox Series dump of the game, and with 16 GB
 of RAM a page file of 24 GB or more, on an SSD if you can (the game commits up to
-39 GB; see [Set up Windows](#3-set-up-windows-the-biggest-fix-for-freezes)).
+39 GB; see [Set up Windows](#set-up-windows)).
 
 **The quick way (no build):**
 
@@ -174,6 +133,25 @@ of RAM a page file of 24 GB or more, on an SSD if you can (the game commits up t
    ```
 
 Getting into the world takes about 7 minutes with the game on a hard disk.
+
+### Keyboard
+
+The game window must be in front. With a controller connected, the keys work
+on top of it.
+
+| Key | Xbox button |
+|---|---|
+| W A S D | left stick (move) |
+| I J K L | right stick (camera) |
+| Z / C | left / right trigger |
+| Q / E | LB / RB |
+| F / H | left / right stick press |
+| Enter | A |
+| Backspace | B |
+| X / Y | X / Y |
+| Arrow keys | D-pad |
+| Esc | Menu |
+| Tab | View |
 
 **Build it yourself** (Rust stable):
 
