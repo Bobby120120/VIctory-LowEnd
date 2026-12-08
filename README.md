@@ -38,27 +38,20 @@ it runs more than twice as fast as v18, so from v19 this repo is larp's source
 
 Median fps in the world. Higher is better.
 
-| Build | Scene | fps |
+| Version | Scene | fps |
 |---|---|:---:|
-| First working build | cutscene | 3.5 |
-| test9 | busy | 1.9 |
 | v15 | light | 6.5 |
-| test20 | busy | 3.0 |
-| test22 | light / busy | 5.6 / 3.1 |
-| **v17** | medium | **3.9** |
-| test27 | busy | 3.6 |
-| test28p | very busy | 3.8 |
-| test36 | very busy | 3.3 |
-| **v18** | busy | **4.6** |
-| **v19 (larp)** | busy | **10.3** |
+| v17 | medium | 3.9 |
+| v18 | busy | 4.6 |
+| **v19 (larp)** | busy | **10.0** |
 
-v19 was measured at 1080p with the settings below, over 15 minutes of play.
+v19 was measured on 2026-12-08 at 1080p with the settings below and `stream_budget = 6236`: median over the first 5 minutes of play, no crashes. The card was 89% busy, so it is the limit.
 
 ## Run it
 
 1. Download `larp-v1.2.3-windows-FULL.zip` from the [release](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest) and unzip it.
 2. Run `configure.cmd` and pick your game folder.
-3. In `options.ini` set `stream_budget = 4000` (an 8 GB card).
+3. In `options.ini` set `stream_budget = 6236` (the game's own; `default` lets larp cut it to a third of the card).
 4. Start with `series-x.cmd`. The first start builds every pipeline (on my PC: overnight). Later starts load them in minutes.
 5. Optional, for faster loading: right-click `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` → Run as administrator.
 
@@ -76,7 +69,7 @@ You can also set them in the game with **F10**.
 ### What I learned
 
 - **Map flickers between two shapes:** Reflex Boost or frame generation (larp issue #1708). Leave Reflex at default.
-- **Textures load and drop, then a crash:** `stream_budget` too low. 2500 filled up when driving; 4000 holds.
+- **Map won't open, saving says out of storage, phone apps slow, textures load and drop:** `stream_budget` too low. On an 8 GB card `default` means 2424 MB, which fills and refuses millions of loads a minute. 6236 (the game's own) fixed all of it and the card still used only about 5.9 GB.
 - **Slow menu and map, stutter after changing settings:** larp builds new pipelines for the new settings. It goes away once they're built.
 - **Frame cap:** larp goes up to 60. With 2x frame generation that shows up to 120.
 
