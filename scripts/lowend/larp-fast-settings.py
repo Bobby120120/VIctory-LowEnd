@@ -10,13 +10,13 @@ FAST = {
     'upscaler': 'dlss',
     'upscaler_mode': 'ultra performance',
     'frame_generation': '2x',
-    # default: '2 levels down' made the map flicker between two textures
+    # full detail: '1 level down' blurred everything; the pool (stream_budget 6236) caps the card's memory
     'texture_detail': 'default',
     'motion_blur': 'off',
     'nvapi_cvv': 'off',
     'reflex': 'default',  # boost makes shapes flicker (larpcity/larp#1708)
     # fewer draws
-    'lod_scale': 'default',  # 0.5 suspected in the flicker too
+    'lod_scale': '0.5',  # less geometry: the heaviest card work is mesh draws
     'grass_lod': '0.25',
     'small_cull_threshold': '4',
     'vehicle_hd_count': '1',
@@ -30,6 +30,9 @@ FAST = {
     'shadow_long_shadows': 'off',
     'shadow_particle_shadows': 'off',
     'shadow_alpha_tinted_shadows': 'off',
+    'shadow_alpha_shadow_quality': 'low',
+    'directional_screen_space_shadow_quality': '0',
+    'world_height_shadow_quality': '0',
     # lighter card work
     'global_illumination_quality': 'low',
     'reflection_quality': 'low',
@@ -39,6 +42,19 @@ FAST = {
     'water_quality': 'low',
     'water_simulation_quality': 'low',
     'water_reflection_ssr': 'off',
+    'water_lighting_quality': 'low',
+    'water_surface_wave_sim_quality': 'low',
+    'water_tessellation_quality': 'low',
+    'water_reflection_res_x': '256',
+    'water_reflection_res_y': '128',
+    # from a low-end pack for a 6 GB RTX 3050
+    'map_msaa': 'off',
+    'lens_flares_screen_res_div_exponent': '4',
+    'timecycle_quality': 'low',
+    'imposter_quality': 'low',
+    'volumetrics_raymarch_resolution_unclamped': 'off',
+    'decoration_resolution_shift': '2',
+    'lighting_quality': 'medium',
     'particle_quality': 'low',
     'bvh_quality': 'low',
     'rt_directional_shadows': 'low',
