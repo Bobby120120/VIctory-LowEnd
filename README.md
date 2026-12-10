@@ -22,7 +22,7 @@ Up to v18 this repo was my own low-end fork of [VIctory](https://github.com/Marv
 [larp](https://github.com/larpcity/larp) comes from the same code and builds every
 pipeline before you spawn, so the game doesn't drop draws while you play. On my PC
 it runs more than twice as fast as v18, so from v19 this repo is larp's source
-(v1.2.3, commit `eb85fe36`) plus my low-end settings.
+(v20: v1.3.0-rc.1, commit `a6a5cf92`) plus my low-end settings.
 
 ## My PC
 
@@ -44,15 +44,17 @@ Median fps in the world. Higher is better.
 | v17 | medium | 3.9 |
 | v18 | busy | 4.6 |
 | **v19 (larp)** | busy | **10.0** |
+| **v20 (larp 1.3.0)** | busier | **8.5** |
 
 v19 was measured on 2026-12-08 at 1080p with the settings below and `stream_budget = 6236`: median over the first 5 minutes of play, no crashes. The card was 89% busy, so it is the limit.
+v20 was measured the same way on 2026-12-09, but later in the story: about 7,500 draws a frame against about 4,800, so the two numbers are not the same scene. 9.0 fps over the next 10 minutes, no crashes, card 82% busy.
 
 ## Run it
 
-1. Download `larp-v1.2.3-windows-FULL.zip` from the [release](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest) and unzip it.
+1. Download `larp-v1.3.0-rc.1-windows-FULL.zip` from [larp's release](https://github.com/larpcity/larp/releases/tag/v1.3.0-rc.1) and unzip it (or build this repo: `cargo build --release -p larp`).
 2. Run `configure.cmd` and pick your game folder.
 3. In `options.ini` set `stream_budget = 6236` (the game's own; `default` lets larp cut it to a third of the card).
-4. Start with `series-x.cmd`. The first start builds every pipeline (on my PC: overnight). Later starts load them in minutes.
+4. Start with `series-x.cmd`. The first start builds every pipeline (on my PC: 2.5 hours). Later starts load them in about a minute.
 5. Optional, for faster loading: right-click `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` → Run as administrator.
 
 ### Low-end settings
@@ -72,6 +74,9 @@ You can also set them in the game with **F10**.
 - **Map won't open, saving says out of storage, phone apps slow, textures load and drop:** `stream_budget` too low. On an 8 GB card `default` means 2424 MB, which fills and refuses millions of loads a minute. 6236 (the game's own) fixed all of it and the card still used only about 5.9 GB.
 - **Slow menu and map, stutter after changing settings:** larp builds new pipelines for the new settings. It goes away once they're built.
 - **Frame cap:** larp goes up to 60. With 2x frame generation that shows up to 120.
+- **Icon map stuck on a blue screen:** Series S (`series-s.cmd`) gives the game less streaming memory. Use `series-x.cmd`.
+- **Ground black on the map:** Map multisampling turned on. The game's own value is off; leave it.
+- **Faster starts with two hard disks (build of this repo):** keep the pipelines on the disk the game is not on (`LARP_PIPELINE_CACHE_DIR`), and the set a start loads on the other one (`LARP_PIPELINE_STARTUP_DIR`, filled by [`scripts/lowend/copy-startup-pipelines.ps1`](scripts/lowend/copy-startup-pipelines.ps1) after the game closes). Both disks then read at once. v20 loads its pipelines in 53 s (v19 from one disk: about 3 minutes); larp 1.3.0's own warm list helps too, so the split's part alone is not measured.
 
 ### Keys
 

@@ -48,7 +48,6 @@ FAST = {
     'water_reflection_res_x': '256',
     'water_reflection_res_y': '128',
     # from a low-end pack for a 6 GB RTX 3050
-    'map_msaa': 'off',
     'lens_flares_screen_res_div_exponent': '4',
     'timecycle_quality': 'low',
     'imposter_quality': 'low',
