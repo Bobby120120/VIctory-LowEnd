@@ -3,7 +3,7 @@
 # VIctory Low-End
 
 **The Xbox Series build of GTA VI, running on an old, low-end PC.**<br>
-Now based on [larp](https://github.com/larpcity/larp) v1.3.0-rc.1, with settings tuned for low-end PCs.
+Now based on [VODKA](https://github.com/skuza-oss/vodka) v0.6.0, with fixes and settings for low-end PCs.
 
 [![Release](https://img.shields.io/github/v/release/Bobby120120/VIctory-LowEnd?label=release&color=2ea44f)](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
@@ -16,13 +16,18 @@ No game files here: bring your own dump.
 
 ---
 
-## Why larp now
+## Why VODKA now
 
-Up to v18 this repo was my own low-end fork of [VIctory](https://github.com/Marvisak/VIctory).
-[larp](https://github.com/larpcity/larp) comes from the same code and builds every
-pipeline before you spawn, so the game doesn't drop draws while you play. On my PC
-it runs more than twice as fast as v18, so from v19 this repo is larp's source
-(v20: v1.3.0-rc.1, commit `a6a5cf92`) plus my low-end settings.
+[VODKA](https://github.com/skuza-oss/vodka) by skuza is a fork of [larp](https://github.com/larpcity/larp), which v19 and v20 used.
+On my PC it feels smoother, so from v21 this repo is VODKA's source (v0.6.0, commit `88d765f7`) plus:
+
+- **Shadows built ahead:** `prepare-shadows.cmd` builds, once, the shadows that otherwise freeze the game the first time you see them (up to 2.4 seconds on my PC).
+- **Crash fixes:** a script that read from an empty address, and a race in the game's own memory allocator (the second one from larp and later VODKA versions).
+- **Object detail stays where you set it:** the game put it back to full after about a minute.
+- **Save backups:** the saves of your last 10 starts are kept.
+- **Smaller changes:** graphics memory the driver refused is asked for again after 10 seconds, the start waits 10 seconds (not 3) for pipelines that come late from a hard disk, one graphics thread runs at a lower priority, and the log shows disk reads and page faults for slow frames.
+
+It needs an NVIDIA RTX card. For AMD, use [larp](https://github.com/larpcity/larp/releases).
 
 ## My PC
 
@@ -43,55 +48,57 @@ Median fps in the world. Higher is better.
 | v15 | light | 6.5 |
 | v17 | medium | 3.9 |
 | v18 | busy | 4.6 |
-| **v19 (larp)** | busy | **10.0** |
-| **v20 (larp 1.3.0)** | busier | **8.5** |
+| v19 (larp) | busy | 10.0 |
+| v20 (larp 1.3.0) | busier | 8.5 |
+| **v21 (VODKA 0.6.0)** | 2 hours of play | **about 10.7** |
 
-v19 was measured on 2026-12-08 at 1080p with the settings below and `stream_budget = 6236`: median over the first 5 minutes of play, no crashes. The card was 89% busy, so it is the limit.
+v19 was measured on 2026-12-08 at 1080p with low settings and `stream_budget = 6236`: median over the first 5 minutes of play, no crashes. The card was 89% busy, so it is the limit.
 v20 was measured the same way on 2026-12-09, but later in the story: about 7,500 draws a frame against about 4,800, so the two numbers are not the same scene. 9.0 fps over the next 10 minutes, no crashes, card 82% busy.
+
+v21 is the median of one long session on 2026-12-12 at 1080p (about 4,300 draws a frame), from frames that took 65 ms or longer: the log leaves out faster ones. Different place and method, so don't compare it directly with v19 and v20. No crashes. It still stutters: about 11 freezes over 0.3 seconds every 10 minutes, down from 17 before the shadow step and fixes.
 
 ## Run it
 
+You need an NVIDIA RTX card, a CPU with AVX2 and Windows 10 or 11.
+
 1. Download the `VIctory-LowEnd` zip from the [latest release](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest) and unzip it. Everything but the game is in it.
 2. Run `configure.cmd` and give it your game folder.
-3. `options.ini` already has `stream_budget = 6236` (the game's own; `default` lets larp cut it to a third of the card).
-4. Start with `series-x.cmd`. The first start builds every pipeline (on my PC: 2.5 hours). Later starts load them in about a minute.
-5. Optional, for faster loading: right-click `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` → Run as administrator.
+3. Run `prepare-shadows.cmd` once. Wait until the game takes input, then close it. You can stop it and run it again later.
+4. Start with `series-x.cmd`. The first start is the slowest, and new places stutter the first time you see them.
+
+Coming from v19 or v20? Copy the `saves` folder from the old `data\7952987A` into the new one. Don't copy `settings.ini` or `cache`.
 
 ### Low-end settings
 
-[`scripts/lowend/larp-fast-settings.py`](scripts/lowend/larp-fast-settings.py) sets them all in one go (needs Python, larp closed). Use the copy in the release zip:
-
-```powershell
-python larp-fast-settings.py data\7952987A\settings.ini
-```
-
-The main ones: DLSS ultra performance, almost everything else low, shadows low or off.
-You can also set them in the game with **F10**.
+They are already set in the zip: DLSS ultra performance, FSR frame generation 2x, low shadows, 50% crowds and traffic.
+Change them in the game with **F10**. Resolution, frame rate and texture budget are in `options.ini`.
 
 ### What I learned
 
-- **Walls, ground and textures flicker:** global illumination set to low. Leave it at default. The script in this source still sets it to low; the one in the release zip does not.
-- **Map flickers between two shapes:** Reflex Boost or frame generation (larp issue #1708). Leave Reflex at default.
-- **Map won't open, saving says out of storage, phone apps slow, textures load and drop:** `stream_budget` too low. On an 8 GB card `default` means 2424 MB, which fills and refuses millions of loads a minute. 6236 (the game's own) fixed all of it and the card still used only about 5.9 GB.
-- **Slow menu and map, stutter after changing settings:** larp builds new pipelines for the new settings. It goes away once they're built.
-- **Frame cap:** larp goes up to 60. With 2x frame generation that shows up to 120.
-- **Icon map stuck on a blue screen:** Series S (`series-s.cmd`) gives the game less streaming memory. Use `series-x.cmd`.
-- **Ground black on the map:** Map multisampling turned on. The game's own value is off; leave it.
-- **Faster starts with two hard disks (build of this repo):** keep the pipelines on the disk the game is not on (`LARP_PIPELINE_CACHE_DIR`), and the set a start loads on the other one (`LARP_PIPELINE_STARTUP_DIR`, filled by [`scripts/lowend/copy-startup-pipelines.ps1`](scripts/lowend/copy-startup-pipelines.ps1) after the game closes). Both disks then read at once. v20 loads its pipelines in 53 s (v19 from one disk: about 3 minutes); larp 1.3.0's own warm list helps too, so the split's part alone is not measured.
+- **Walls, ground and textures flicker:** global illumination set to low. Leave it at default.
+- **Map flickers between two shapes:** Reflex Boost. Leave Reflex at default.
+- **Map won't open, saving says out of storage, textures load and drop:** `stream_budget` too low. 6236 (the game's own) fixed all of it on my 8 GB card.
+- **Stutter after changing settings:** new pipelines are built for the new settings. It goes away once they're built.
+- **Ground black on the map:** map multisampling turned on. Leave it at default.
 
 ### Keys
 
-F9 performance panel, F10 settings, Esc / P / M pause and map.
-All keys: [`docs/controls-and-input.md`](docs/controls-and-input.md).
+F9 performance panel, F10 settings and controls, Esc pause.
+More about keys, mods and ultrawide: [VODKA's own README](docs/VODKA-README.md).
+
+### Build it
+
+`cargo build --release -p larp` makes `target\release\vodka.exe` and `target\shader-replace`. It needs the Visual Studio C++ tools and `dxc` (Windows SDK). The release was built with `RUSTFLAGS=-C target-cpu=x86-64-v3`, fat LTO and one codegen unit. Put both beside the launcher files in [`scripts/lowend/package`](scripts/lowend/package), with the `D3D12`, `dlss` and `fsr` folders from the release zip.
 
 ## Help and results
 
-- **Something broke?** [Open an issue](https://github.com/Bobby120120/VIctory-LowEnd/issues/new/choose) with your CPU, GPU, RAM and `logs\play.log`.
+- **Something broke?** [Open an issue](https://github.com/Bobby120120/VIctory-LowEnd/issues/new/choose) with your CPU, GPU, RAM and `logs\play.log` (after a hang: `logs\play.log.err`).
 - **Got it running?** Post your PC and fps in [Discussions](https://github.com/Bobby120120/VIctory-LowEnd/discussions).
 
 ---
 
-<sub>The code is [larp](https://github.com/larpcity/larp) by larpcity and its contributors
-(their README: [`docs/LARP-README.md`](docs/LARP-README.md)), based on
-[VIctory](https://github.com/Marvisak/VIctory). Versions up to v18 are in this repo's
+<sub>The code is [VODKA](https://github.com/skuza-oss/vodka) by skuza and its contributors
+(their README: [`docs/VODKA-README.md`](docs/VODKA-README.md)), a fork of
+[larp](https://github.com/larpcity/larp) by larpcity, which is based on
+[VIctory](https://github.com/Marvisak/VIctory). Older versions are in this repo's
 history and tags. GPL-3.0, see [`LICENSE`](LICENSE).</sub>
