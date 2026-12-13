@@ -3,7 +3,7 @@
 # VIctory Low-End
 
 **The Xbox Series build of GTA VI, running on an old, low-end PC.**<br>
-Now based on [larp](https://github.com/larpcity/larp) v1.2.3, with settings tuned for low-end PCs.
+Now based on [larp](https://github.com/larpcity/larp) v1.3.0-rc.1, with settings tuned for low-end PCs.
 
 [![Release](https://img.shields.io/github/v/release/Bobby120120/VIctory-LowEnd?label=release&color=2ea44f)](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
@@ -51,25 +51,26 @@ v20 was measured the same way on 2026-12-09, but later in the story: about 7,500
 
 ## Run it
 
-1. Download `larp-v1.3.0-rc.1-windows-FULL.zip` from [larp's release](https://github.com/larpcity/larp/releases/tag/v1.3.0-rc.1) and unzip it (or build this repo: `cargo build --release -p larp`).
-2. Run `configure.cmd` and pick your game folder.
-3. In `options.ini` set `stream_budget = 6236` (the game's own; `default` lets larp cut it to a third of the card).
+1. Download the `VIctory-LowEnd` zip from the [latest release](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest) and unzip it. Everything but the game is in it.
+2. Run `configure.cmd` and give it your game folder.
+3. `options.ini` already has `stream_budget = 6236` (the game's own; `default` lets larp cut it to a third of the card).
 4. Start with `series-x.cmd`. The first start builds every pipeline (on my PC: 2.5 hours). Later starts load them in about a minute.
 5. Optional, for faster loading: right-click `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` → Run as administrator.
 
 ### Low-end settings
 
-[`scripts/lowend/larp-fast-settings.py`](scripts/lowend/larp-fast-settings.py) sets them all in one go (larp closed):
+[`scripts/lowend/larp-fast-settings.py`](scripts/lowend/larp-fast-settings.py) sets them all in one go (needs Python, larp closed). Use the copy in the release zip:
 
 ```powershell
-python scripts\lowend\larp-fast-settings.py <Larp folder>\data\7952987A\settings.ini
+python larp-fast-settings.py data\7952987A\settings.ini
 ```
 
-The main ones: DLSS ultra performance, everything else low, shadows low or off.
+The main ones: DLSS ultra performance, almost everything else low, shadows low or off.
 You can also set them in the game with **F10**.
 
 ### What I learned
 
+- **Walls, ground and textures flicker:** global illumination set to low. Leave it at default. The script in this source still sets it to low; the one in the release zip does not.
 - **Map flickers between two shapes:** Reflex Boost or frame generation (larp issue #1708). Leave Reflex at default.
 - **Map won't open, saving says out of storage, phone apps slow, textures load and drop:** `stream_budget` too low. On an 8 GB card `default` means 2424 MB, which fills and refuses millions of loads a minute. 6236 (the game's own) fixed all of it and the card still used only about 5.9 GB.
 - **Slow menu and map, stutter after changing settings:** larp builds new pipelines for the new settings. It goes away once they're built.
