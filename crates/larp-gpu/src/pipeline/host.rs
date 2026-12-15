@@ -99,14 +99,24 @@ impl GraphicsState {
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
     /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
-    /// static shadow-cache cascades and shadow maps) stay synchronous so the
-    /// shadow cache never commits with dropped casters for the first 15–30 s
-    /// of play; fullscreen lighting, post-processing, and UI also stay
+    /// static shadow-cache cascades and shadow maps) stay synchronous while the
+    /// world loads so the shadow cache never commits with dropped casters for
+    /// the first 15–30 s of play ([`Self::is_depth_only`]); fullscreen lighting, post-processing, and UI also stay
     /// synchronous.
     pub(crate) fn is_depth_tested_geometry(&self) -> bool {
         self.depth.DepthEnable.as_bool()
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
+    }
+
+    /// Whether this pipeline only writes depth (a shadow caster). Once in play
+    /// its draws are skipped too while it is being made
+    /// (`Pending::is_skippable_shadow`).
+    pub(crate) fn is_depth_only(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets == 0
     }
 }
 
@@ -2071,13 +2081,20 @@ mod tests {
         let mut g = GraphicsState::default();
         assert!(!g.is_depth_tested_geometry());
 
-        // Depth-only / shadow pass (NumRenderTargets = 0, D32_FLOAT) -> sync so static shadow caches never drop casters.
+        // Depth-only / shadow pass (NumRenderTargets = 0, D32_FLOAT) -> sync while the world loads so static shadow caches never drop casters.
+        assert!(!g.is_depth_only());
         g.depth_format = DXGI_FORMAT_D32_FLOAT;
         assert!(!g.is_depth_tested_geometry());
+        assert!(g.is_depth_only());
+        // Depth tested and not written: what it writes is elsewhere.
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert!(!g.is_depth_only());
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
 
         // Depth-tested world geometry (NumRenderTargets = 1, D32_FLOAT) -> async.
         g.targets.NumRenderTargets = 1;
         assert!(g.is_depth_tested_geometry());
+        assert!(!g.is_depth_only());
 
         // Fullscreen lighting / post-process / UI with DepthEnable=false -> sync.
         g.depth.DepthEnable = false.into();

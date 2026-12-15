@@ -30,6 +30,12 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
+    if execute {
+        larp_core::logging::write_aside();
+        // Two disks' worth of reading for the loading screen, begun before anything waits for it.
+        larp_hle::modules::d3d12x::open_load_pack(&cfg.cache_subdir("pipelines")?);
+        larp_hle::loadahead::start(exe.parent().unwrap_or(Path::new(".")), &cfg.cache_dir);
+    }
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -251,6 +257,7 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    larp_loader::record_freezes(larp_hle::modules::d3d12x::current_frame);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.

@@ -1,17 +1,20 @@
-VIctory Low-End v21
+VIctory Low-End v22
 Everything the program needs is in this folder. The game is not: you need
 your own dump (the folder with game_scarlett_master.exe).
 
 You need an NVIDIA RTX card, a CPU with AVX2 and Windows 10 or 11.
 AMD cards are not supported by this version.
 
-1. Unzip this to a folder with free space (not inside the game's folder).
-2. Run configure.cmd and give it your game folder.
+1. Unzip this to a folder with 25 GB of free space (not inside the game's
+   folder).
+2. Run configure.cmd and give it your game folder. It also asks to raise
+   NVIDIA's shader memory for vodka.exe: say y, or the game can crash.
 3. Run prepare-shadows.cmd once. It builds the shadows ahead of time, so
    they freeze the game less while you play. Wait until the game takes
    input, then close it. You can stop it and run it again later.
-4. Start series-x.cmd and play. The first start is the slowest, and new
-   places stutter the first time you see them.
+4. Start series-x.cmd and play. The first start is the slowest: it also
+   writes down what it reads, so the next ones are faster. New places
+   stutter the first time you see them.
 
 The low-end settings are already set: DLSS ultra performance, FSR frame
 generation 2x, low shadows, 50% crowds and traffic. Change them in the game
@@ -19,18 +22,21 @@ with F10. Resolution, frame rate and texture budget are in options.ini.
 
 Keep "global illumination" at default: low makes walls and ground flicker.
 
+Coming from v21? Close the game. Copy the folders data and cache from v21
+into this folder (say yes to replacing), then run configure.cmd. Your saves,
+settings and shaders stay, nothing is built again.
+
 Coming from v19 or v20? Copy the "saves" folder from the old data\7952987A
 into this one's data\7952987A. Do not copy settings.ini or cache.
 Your last 10 starts' saves are kept in data\saves-backup.
 
 Keys: F9 performance panel, F10 settings, Esc pause.
-Problems: the log is logs\play.log. If the game hung or you closed its
-window, it is logs\play.log.err or the newest logs\killed-*.err.
+Problems: the log is logs\play.log. The logs before it are logs\old-*.log.
 
 What is in here
 - vodka.exe: VODKA v0.6.0 by skuza (a fork of larp by larpcity) with our
   fixes, GPL-3.0, see LICENSE.
-  Source: https://github.com/Bobby120120/VIctory-LowEnd (tag v21)
+  Source: https://github.com/Bobby120120/VIctory-LowEnd (tag v22)
   VODKA:  https://github.com/skuza-oss/vodka
 - The Microsoft, NVIDIA DLSS and AMD FSR files are unchanged and under
   their makers' own terms:

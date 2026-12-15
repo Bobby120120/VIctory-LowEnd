@@ -253,6 +253,7 @@ pub fn save_pipelines_on_console_close() {
         // CTRL_C_EVENT, CTRL_BREAK_EVENT, or CTRL_CLOSE_EVENT.
         if event <= 2 {
             larp_gpu::pipeline::save_pipeline_cache();
+            larp_core::logging::write_here();
         }
         0
     }
@@ -341,6 +342,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        larp_core::logging::write_here();
     }
     host::terminate_process(process, code)
 }

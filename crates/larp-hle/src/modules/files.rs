@@ -535,6 +535,13 @@ pub extern "system" fn ReadFile(
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
+    // Before the read: the title may let go of it as soon as that is done.
+    // SAFETY: the title's, live for this call.
+    let at = unsafe { overlapped.cast::<windows_sys::Win32::System::IO::OVERLAPPED>().as_ref() }.map(|o| {
+        // SAFETY: plain numbers either way.
+        let place = unsafe { o.Anonymous.Anonymous };
+        u64::from(place.OffsetHigh) << 32 | u64::from(place.Offset)
+    });
     let (done, error) = {
         // The kernel's write into a page that is not mapped fails the read
         // with no fault a handler could wait out: no change of the runtime's
@@ -565,6 +572,9 @@ pub extern "system" fn ReadFile(
         }
     }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
+    if done != 0 {
+        crate::loadahead::note(file, at, len.into());
+    }
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };

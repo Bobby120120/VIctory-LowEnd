@@ -45,7 +45,8 @@ $env:LARP_FRAME_RATE = $opt['frame_rate']
 $env:LARP_DISPLAY_MODE = 'borderless'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
-$env:LARP_DSTORAGE_CACHE_GB = '6'
+# The store of unpacked textures (in cache\) takes nothing new once it is this big.
+$env:LARP_DSTORAGE_CACHE_GB = '12'
 $env:LARP_DSTORAGE_WORKERS = '8'
 # Only compute and already drawn pipelines at the start, not all of them (that takes hours on an old PC).
 $env:LARP_LAZY_PIPELINES = '1'
@@ -74,8 +75,10 @@ if (Test-Path -LiteralPath $saves) {
     Get-ChildItem -LiteralPath $kept -Directory | Where-Object Name -Match '^\d{8}-\d{6}$' | Sort-Object Name -Descending |
         Select-Object -Skip 10 | Remove-Item -Recurse -Force
 }
-# The log of a run that was killed is kept.
-if (Test-Path -LiteralPath "$log.err") { Move-Item -LiteralPath "$log.err" (Join-Path $logs "killed-$stamp.err") }
+# The logs of the last 5 starts are kept.
+if (Test-Path -LiteralPath $log) { Move-Item -LiteralPath $log (Join-Path $logs "old-$stamp.log") }
+Get-ChildItem -LiteralPath $logs -File | Where-Object Name -Match '^old-\d{8}-\d{6}\.log$' | Sort-Object Name -Descending |
+    Select-Object -Skip 5 | Remove-Item -Force
 
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 Set-Location -LiteralPath $here
@@ -88,10 +91,8 @@ if ($opt['stream_budget'] -ne 'auto') { $args_ += '--stream-budget', $opt['strea
 $args_ += '--', '-skipToIIS'
 $p = Start-Process -FilePath (Join-Path $here 'vodka.exe') -NoNewWindow -PassThru `
     -ArgumentList $args_ `
-    -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    -RedirectStandardOutput (Join-Path $logs 'start.txt') -RedirectStandardError $log
 $null = $p.Handle
 $p.WaitForExit()
-Get-Content -LiteralPath "$log.err" | Add-Content -LiteralPath $log
-Remove-Item -LiteralPath "$log.err"
 Write-Host "exit $($p.ExitCode)"
 exit $p.ExitCode

@@ -231,6 +231,8 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
+    /// When a depth-only draw was first skipped for it ([`Pending::is_skippable_shadow`]).
+    shadow_skipped: OnceLock<Instant>,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -277,6 +279,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            shadow_skipped: OnceLock::new(),
             base: None,
         }
     }
@@ -296,6 +299,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
+            shadow_skipped: OnceLock::new(),
             base: Some(base.clone()),
         }
     }
@@ -431,6 +435,13 @@ impl Pending {
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
             std::sync::atomic::fence(Ordering::SeqCst);
+            if let Some(skipped) = self.shadow_skipped.get() {
+                tracing::info!(
+                    ms = skipped.elapsed().as_millis() as u64,
+                    shaders = ?self.shaders,
+                    "pipeline: depth-only one made, its draws were skipped meanwhile"
+                );
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -500,6 +511,16 @@ impl Pending {
             && self
                 .graphics_state()
                 .is_some_and(GraphicsState::is_depth_tested_geometry)
+    }
+
+    /// Whether a draw with it is skipped in play while it is being made,
+    /// where the title's thread stood for up to 1.5 s: a depth-only pass
+    /// (a shadow caster, or the depth prepass). Not while the world loads
+    /// ([`ingame_tick`]), whose shadow caches would keep the holes.
+    fn is_skippable_shadow(&self) -> bool {
+        IN_PLAY.load(Ordering::Relaxed)
+            && !self.lasting()
+            && self.graphics_state().is_some_and(GraphicsState::is_depth_only)
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -709,8 +730,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // pipeline (`draw::State::quad_pipeline`) while workers finish building
         // them (#1640), eliminating multi-second title-thread stalls.
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
+        let skip_shadow = p.is_skippable_shadow();
+        if !skip_quad && (!(p.is_async_geometry() || skip_shadow) || wait_all_graphics()) {
             wait_for(p, frame);
+        } else if skip_shadow && !skip_quad && p.made.get().is_none() {
+            let _ = p.shadow_skipped.set(Instant::now());
         }
     } else {
         wait(p, frame);
@@ -1440,6 +1464,54 @@ const HOLD_EMPTY: Duration = Duration::from_secs(10);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Whether the game has ticked for [`SETTLE`] since its last loading screen
+/// ([`ingame_tick`]).
+static IN_PLAY: AtomicBool = AtomicBool::new(false);
+
+/// How long after a loading screen the shadow caches may still be filling
+/// (casters skipped then left holes for the first 15-30 s).
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// Ticks further apart than this had a loading screen between them, which does
+/// not tick. Above the longest freeze seen in play (4.5 s).
+const LOADING_GAP: Duration = Duration::from_secs(10);
+
+/// Since when the game has been ticking at `now`: `last` is that and the last tick.
+fn ticking_since(last: Option<(Instant, Instant)>, now: Instant) -> Instant {
+    match last {
+        Some((since, at)) if now.duration_since(at) < LOADING_GAP => since,
+        _ => now,
+    }
+}
+
+/// Since when the game has been ticking, and its last tick.
+static TICKING: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
+
+/// Whether the game does not tick now: its menu, or a loading screen. There is
+/// no frame to protect from the workers, and the title is held at the end of
+/// its first loading screen until the queue is empty.
+fn loading() -> bool {
+    let last = *TICKING.lock().unwrap_or_else(|e| e.into_inner());
+    last.is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(2))
+}
+
+/// See [`IN_PLAY`].
+pub fn in_play() -> bool {
+    IN_PLAY.load(Ordering::Relaxed)
+}
+
+/// The title's update thread runs a tick of the game in play.
+pub fn ingame_tick() {
+    let now = Instant::now();
+    let mut last = TICKING.lock().unwrap_or_else(|e| e.into_inner());
+    let since = ticking_since(*last, now);
+    *last = Some((since, now));
+    let settled = now.duration_since(since) >= SETTLE;
+    if IN_PLAY.swap(settled, Ordering::Relaxed) != settled {
+        tracing::info!(settled, "pipelines: in play, a new shadow's draws are skipped while it is made (settled=true) or waited for");
+    }
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1463,6 +1535,8 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    // A push just before this may have woken a worker that takes nothing in play.
+    AVAILABLE.notify_all();
     sync_driver_compiler_priority(false);
     super::shed_dxil();
     tracing::info!(
@@ -1797,7 +1871,13 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        if bulk_building() {
+            AVAILABLE.notify_one();
+        } else {
+            // In play most workers sleep on ([`next`]): one woken alone can be
+            // one of those, and what a skipped draw asked for stays unmade.
+            AVAILABLE.notify_all();
+        }
     }
 }
 
@@ -1845,7 +1925,7 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
         // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
         // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
         // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap {
+        let popped = if bulk_building() || worker < cap || loading() {
             queue.pop(worker)
         } else if worker < req_cap {
             queue.pop_requested(worker)
@@ -2013,7 +2093,7 @@ fn wait_for_commit_headroom(worker: usize) {
             "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
         );
     }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
+    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && (bulk_building() || loading()) {
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
             Some((c, p)) => {
@@ -2295,7 +2375,8 @@ fn workers() -> bool {
                         sync_worker_priority(bulk, &mut current_bulk);
                         if !bulk {
                             sync_driver_compiler_priority(false);
-                        } else {
+                        }
+                        if bulk || loading() {
                             wait_for_commit_headroom(i);
                         }
                         let asked = Instant::now();
@@ -2383,6 +2464,15 @@ mod tests {
             assert!(!preload_on_creation(true, false, tier));
             assert!(preload_on_creation(false, false, tier));
         }
+    }
+
+    #[test]
+    fn a_loading_screen_starts_the_settling_again_and_a_freeze_does_not() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert_eq!(ticking_since(None, at(5)), at(5));
+        assert_eq!(ticking_since(Some((at(5), at(60))), at(65)), at(5));
+        assert_eq!(ticking_since(Some((at(5), at(60))), at(60) + LOADING_GAP), at(60) + LOADING_GAP);
     }
 
     #[test]

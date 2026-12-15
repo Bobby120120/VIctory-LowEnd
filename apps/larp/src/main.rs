@@ -270,7 +270,9 @@ fn main() -> Result<()> {
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+            let ran = run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args);
+            larp_core::logging::write_here();
+            ran
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),

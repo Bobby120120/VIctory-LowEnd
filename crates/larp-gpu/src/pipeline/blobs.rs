@@ -518,7 +518,15 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
+    let path = path_of(dir, name);
+    let bytes = match crate::pack::get(&path) {
+        Some(bytes) => Ok(bytes),
+        None => std::fs::read(&path).inspect(|bytes| {
+            if validated_payload(bytes).is_some() {
+                crate::pack::add(&path, bytes, false);
+            }
+        }),
+    };
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
@@ -1043,6 +1051,9 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
             buf.extend_from_slice(&header(blob));
             buf.extend_from_slice(blob);
             let result = file.write_all(&buf);
+            if result.is_ok() {
+                crate::pack::add(&path, &buf, replace);
+            }
             buf.clear();
             if buf.capacity() > (4 << 20) {
                 buf.shrink_to(1 << 20);

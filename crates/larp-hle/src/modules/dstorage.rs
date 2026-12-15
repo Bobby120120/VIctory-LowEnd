@@ -1462,6 +1462,10 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Err(error) => break Err(from_win32(&error)),
         }
     };
+    if result.is_ok() {
+        use std::os::windows::io::AsRawHandle;
+        crate::loadahead::note(file.as_raw_handle(), Some(request.offset), out.len() as u64);
+    }
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }

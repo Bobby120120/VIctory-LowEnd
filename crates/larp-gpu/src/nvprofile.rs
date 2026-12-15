@@ -252,6 +252,12 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
+/// What the setting becomes: a heap of [`BIT`]'s 1 GiB, or the larger one that is
+/// there already (adding the bit to 2 GiB would make it 3).
+fn with_heap(before: u32) -> u32 {
+    if before >= BIT { before } else { before | BIT }
+}
+
 /// Has the bit in the setting of this program's profile (the module's
 /// comment), through `api`.
 fn write(api: &Api) -> Result<Done, Refused> {
@@ -312,7 +318,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         SETTING_NOT_FOUND => 0,
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
-    let now = before | BIT;
+    let now = with_heap(before);
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -425,6 +431,18 @@ pub fn command() -> i32 {
                 println!("NVIDIA driver profile: the shader heap setting could not be written ({why})");
                 1
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_larger_heap_is_kept() {
+        for (before, now) in
+            [(0, 0x4000_0000), (1, 0x4000_0001), (0x4000_0000, 0x4000_0000), (0x8000_0000, 0x8000_0000)]
+        {
+            assert_eq!(super::with_heap(before), now, "{before:#x}");
         }
     }
 }

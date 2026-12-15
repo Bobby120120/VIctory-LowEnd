@@ -171,7 +171,10 @@ fn build() -> &'static [u8; 32] {
             );
         }
         let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        // This file's part is its text from before the load pack, which changes no entry: a new
+        // text would have every shader translated again. Take the file's own text again
+        // (`include_str!("shader_cache.rs")`) with a change of what an entry holds.
+        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache_key.txt")]) {
             hash_source_normalized(&mut hash, source);
         }
         hash.update(&limit.to_le_bytes());
@@ -444,13 +447,22 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
+    let packed = cache.path_for(&larp_pipeline::CacheKey::new(&converter, &input));
+    if let Some(shader) = crate::pack::get(&packed).and_then(|b| decode(&b)) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(shader);
+    }
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            std::fs::read(&path).ok().and_then(|b| {
+                let shader = decode(&b)?;
+                crate::pack::add(&path, &b, false);
+                Some(shader)
+            })
         };
         if let Some(shader) = read {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {

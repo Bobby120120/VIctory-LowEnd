@@ -1194,6 +1194,16 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// Whether the game is in play, past its loading screen (`make::in_play`).
+pub fn in_play() -> bool {
+    make::in_play()
+}
+
+/// The title runs a tick of the game in play (`make::ingame_tick`).
+pub fn ingame_tick() {
+    make::ingame_tick();
+}
+
 /// How many of `max` threads compiling host pipelines may compile at once
 /// with the host's commit headroom now (`make::effective_compile_slots`):
 /// for an offline warm of the cache, by the same line a run's bulk

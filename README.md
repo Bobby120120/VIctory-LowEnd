@@ -21,6 +21,9 @@ No game files here: bring your own dump.
 [VODKA](https://github.com/skuza-oss/vodka) by skuza is a fork of [larp](https://github.com/larpcity/larp), which v19 and v20 used.
 On my PC it feels smoother, so from v21 this repo is VODKA's source (v0.6.0, commit `88d765f7`) plus:
 
+- **Faster start (v22):** what a start reads from the disk is written down and read ahead the next time. On my PC the game takes input after 71 seconds, was 121.
+- **New shadows don't stop the game (v22):** a shadow that isn't built yet is left out for a moment (0.4 seconds, mostly) instead of freezing the picture.
+- **Fewer freezes from the log (v22):** writing the log no longer holds up the game.
 - **Shadows built ahead:** `prepare-shadows.cmd` builds, once, the shadows that otherwise freeze the game the first time you see them (up to 2.4 seconds on my PC).
 - **Crash fixes:** a script that read from an empty address, and a race in the game's own memory allocator (the second one from larp and later VODKA versions).
 - **Object detail stays where you set it:** the game put it back to full after about a minute.
@@ -51,20 +54,25 @@ Median fps in the world. Higher is better.
 | v19 (larp) | busy | 10.0 |
 | v20 (larp 1.3.0) | busier | 8.5 |
 | **v21 (VODKA 0.6.0)** | 2 hours of play | **about 10.7** |
+| **v22 (VODKA 0.6.0)** | busier, while sharing the screen | **about 8.3** |
 
 v19 was measured on 2026-12-08 at 1080p with low settings and `stream_budget = 6236`: median over the first 5 minutes of play, no crashes. The card was 89% busy, so it is the limit.
 v20 was measured the same way on 2026-12-09, but later in the story: about 7,500 draws a frame against about 4,800, so the two numbers are not the same scene. 9.0 fps over the next 10 minutes, no crashes, card 82% busy.
 
 v21 is the median of one long session on 2026-12-12 at 1080p (about 4,300 draws a frame), from frames that took 65 ms or longer: the log leaves out faster ones. Different place and method, so don't compare it directly with v19 and v20. No crashes. It still stutters: about 11 freezes over 0.3 seconds every 10 minutes, down from 17 before the shadow step and fixes.
 
+v22 is the median of 1 hour 52 minutes on 2026-12-14, measured like v21 but in busier places and while sharing the screen in a call. No crashes. In equally busy places, without the screen sharing, a frame takes about as long as in v21: v22 is about freezes and loading, not more fps.
+
 ## Run it
 
 You need an NVIDIA RTX card, a CPU with AVX2 and Windows 10 or 11.
 
 1. Download the `VIctory-LowEnd` zip from the [latest release](https://github.com/Bobby120120/VIctory-LowEnd/releases/latest) and unzip it. Everything but the game is in it.
-2. Run `configure.cmd` and give it your game folder.
+2. Run `configure.cmd` and give it your game folder. It also asks to raise NVIDIA's shader memory for `vodka.exe`: say yes, or the game can crash.
 3. Run `prepare-shadows.cmd` once. Wait until the game takes input, then close it. You can stop it and run it again later.
 4. Start with `series-x.cmd`. The first start is the slowest, and new places stutter the first time you see them.
+
+Coming from v21? Copy its `data` and `cache` folders into the new folder and run `configure.cmd`. Nothing is built again.
 
 Coming from v19 or v20? Copy the `saves` folder from the old `data\7952987A` into the new one. Don't copy `settings.ini` or `cache`.
 
@@ -92,7 +100,7 @@ More about keys, mods and ultrawide: [VODKA's own README](docs/VODKA-README.md).
 
 ## Help and results
 
-- **Something broke?** [Open an issue](https://github.com/Bobby120120/VIctory-LowEnd/issues/new/choose) with your CPU, GPU, RAM and `logs\play.log` (after a hang: `logs\play.log.err`).
+- **Something broke?** [Open an issue](https://github.com/Bobby120120/VIctory-LowEnd/issues/new/choose) with your CPU, GPU, RAM and `logs\play.log`.
 - **Got it running?** Post your PC and fps in [Discussions](https://github.com/Bobby120120/VIctory-LowEnd/discussions).
 
 ---
